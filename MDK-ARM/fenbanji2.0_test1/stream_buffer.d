@@ -1,0 +1,14 @@
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/stream_buffer.c
+fenbanji2.0_test1\stream_buffer.o: D:\danpianji\Keil5\ARM\ARMCC\Bin\..\include\stdint.h
+fenbanji2.0_test1\stream_buffer.o: D:\danpianji\Keil5\ARM\ARMCC\Bin\..\include\string.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+fenbanji2.0_test1\stream_buffer.o: D:\danpianji\Keil5\ARM\ARMCC\Bin\..\include\stddef.h
+fenbanji2.0_test1\stream_buffer.o: ../Core/Inc/FreeRTOSConfig.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
+fenbanji2.0_test1\stream_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/stream_buffer.h
