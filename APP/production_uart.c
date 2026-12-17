@@ -16,6 +16,8 @@
 #include "uart_ring.h"
 #include "production_types.h"   /* SystemState_t, SYS_STATE_xxx */
 #include "production_motor.h"   /* Production_Motor_GetPosition */
+#include "xl9555_output.h"
+#include "cmsis_os2.h"
 #include <string.h>
 
 /* ============================================================================
@@ -224,7 +226,34 @@ HAL_StatusTypeDef Production_UART_SendFrame(
     frame_buf[frame_len++] = (uint8_t)(crc & 0xFF);
     frame_buf[frame_len++] = (uint8_t)((crc >> 8) & 0xFF);
 
+    if (cmd == (CMD_DIRECTION_TRACE | 0x80U)) {
+        /* Telemetry must never overwrite a queued heartbeat, command reply or fault. */
+        return uart_ring_try_write(huart, frame_buf, frame_len, 128U);
+    }
     return uart_ring_write(huart, frame_buf, frame_len);
+}
+
+void Production_UART_ServiceDirectionTrace(UART_HandleTypeDef *huart) {
+    static uint32_t last_send_tick;
+    XL9555_TraceBatch_t batch;
+    uint32_t now = osKernelGetTickCount();
+    uint16_t payload_len;
+    if ((now - last_send_tick) < 10U) {
+        return;
+    }
+    last_send_tick = now;
+    if (XL9555_TracePeek(&batch, XL9555_TRACE_REPORT_RECORDS) == 0U) {
+        return;
+    }
+    batch.message_type = 1U;
+    payload_len = (uint16_t)(24U + batch.count * sizeof(XL9555_TraceRecord_t));
+    if (Production_UART_SendFrame(huart, DEVICE_ADDRESS,
+            (uint16_t)batch.records[batch.count - 1U].event_id,
+            CMD_DIRECTION_TRACE | 0x80U, (const uint8_t *)&batch, payload_len) == HAL_OK) {
+        XL9555_TraceCommit(&batch); /* retire only after the whole frame entered the TX queue */
+    } else {
+        XL9555_TraceDeferred(); /* retain events; retry later without blocking control */
+    }
 }
 
 /* ============================================================================
@@ -233,6 +262,7 @@ HAL_StatusTypeDef Production_UART_SendFrame(
 
 HAL_StatusTypeDef Production_UART_SendACK(
     UART_HandleTypeDef* huart,
+    uint8_t  address,
     uint8_t  original_cmd,
     uint16_t sequence,
     uint8_t  result_code,
@@ -243,7 +273,7 @@ HAL_StatusTypeDef Production_UART_SendACK(
     ack_payload[1] = stage;
     return Production_UART_SendFrame(
         huart,
-        DEVICE_ADDRESS,
+        address,
         sequence,
         original_cmd | 0x80,
         ack_payload,
@@ -251,18 +281,89 @@ HAL_StatusTypeDef Production_UART_SendACK(
     );
 }
 
+HAL_StatusTypeDef Production_UART_SendHeartbeatAll(UART_HandleTypeDef *huart,
+                                                  const UartFrame_t *request,
+                                                  const HeartbeatArmSnapshot_t *arms,
+                                                  uint8_t arm_count) {
+    uint8_t payload[UART_HEARTBEAT_ALL_PAYLOAD_LEN] = {0};
+    if (huart == NULL || request == NULL || arms == NULL ||
+        request->cmd != CMD_HEARTBEAT_ALL || request->address != DEVICE_ADDRESS) {
+        return HAL_ERROR; /* Only the controller entry address responds. */
+    }
+    if (request->version != PROTOCOL_VERSION || request->payload_len != 0U) {
+        return Production_UART_SendACK(huart, DEVICE_ADDRESS, CMD_HEARTBEAT_ALL,
+            request->sequence, ACK_RESULT_INVALID_PARAM, ACK_STAGE_COMPLETED);
+    }
+    if (arm_count != UART_HEARTBEAT_ALL_ARM_COUNT) {
+        return Production_UART_SendACK(huart, DEVICE_ADDRESS, CMD_HEARTBEAT_ALL,
+            request->sequence, ACK_RESULT_INVALID_STATE, ACK_STAGE_COMPLETED);
+    }
+    payload[1] = arm_count;
+    for (uint8_t arm = 0U; arm < arm_count; arm++) {
+        uint8_t offset = (uint8_t)(2U + 6U * arm);
+        uint16_t alarm = arms[arm].sys_state == SYS_STATE_ERROR ? arms[arm].last_error : 0U;
+        payload[offset] = arms[arm].address;
+        payload[offset + 1U] = Production_UART_MapSystemState(arms[arm].sys_state);
+        payload[offset + 2U] = arms[arm].homed;
+        payload[offset + 3U] = arms[arm].sys_state == SYS_STATE_ESTOP ? 1U : 0U;
+        payload[offset + 4U] = (uint8_t)alarm;
+        payload[offset + 5U] = (uint8_t)(alarm >> 8);
+    }
+#if UART_RING_DIAG_ENABLE
+    uart_ring_diag_heartbeat(DEVICE_ADDRESS, request->sequence, CMD_HEARTBEAT_ALL);
+#endif
+    return Production_UART_SendFrame(huart, DEVICE_ADDRESS, request->sequence,
+        CMD_HEARTBEAT_ALL | 0x80, payload, sizeof(payload));
+}
+
+#if UART_RING_DIAG_ENABLE
+HAL_StatusTypeDef Production_UART_SendDiagTrace(UART_HandleTypeDef *huart,
+                                               uint8_t address,
+                                               const UartFrame_t *request) {
+    uart_diag_trace_page_t page;
+    uint32_t after_id;
+    uint32_t end_id;
+    uint16_t length;
+    if (request == NULL) {
+        return HAL_ERROR;
+    }
+    if (request->payload_len != 8U) {
+        return Production_UART_SendACK(huart, address, CMD_QUERY_DIAG_TRACE,
+            request->sequence, ACK_RESULT_INVALID_PARAM, ACK_STAGE_COMPLETED);
+    }
+    memcpy(&after_id, &request->payload[0], sizeof(after_id));
+    memcpy(&end_id, &request->payload[4], sizeof(end_id));
+    length = uart_ring_get_trace(after_id, end_id, &page);
+    return Production_UART_SendFrame(huart, address, request->sequence,
+        CMD_QUERY_DIAG_TRACE | 0x80, (const uint8_t *)&page, length);
+}
+#endif
+
 /* ============================================================================
  *  设备状态上报 (0xF0 主动推送)
  * ============================================================================ */
 
+/**
+  * @brief  由设备地址反推臂号（四代机双臂：0x01=臂1，0x02=臂2）
+  * @note   状态帧里的 x/y/z 必须报本臂的真实坐标，不能固定读 X1/Y1/Z1。
+  */
+static uint8_t Production_UART_ArmFromAddress(uint8_t address) {
+    uint8_t arm = (uint8_t)(address - DEVICE_ADDRESS);
+
+    return (arm < (uint8_t)ARM_COUNT) ? arm : 0U;
+}
+
 HAL_StatusTypeDef Production_UART_SendStatus(
     UART_HandleTypeDef* huart,
-    uint8_t  state_code,
+    uint8_t  address,
+    uint8_t state_code,
     uint8_t  homed,
     uint8_t  emergency,
     uint16_t alarm_code
 ) {
     FullStatusPayload_t pkt;
+    uint8_t arm = Production_UART_ArmFromAddress(address);
+
     memset(&pkt, 0, sizeof(pkt));
     pkt.result_code = 0x00;
     pkt.state_code  = state_code;
@@ -270,12 +371,12 @@ HAL_StatusTypeDef Production_UART_SendStatus(
     pkt.emergency   = emergency;
     pkt.alarm_code  = alarm_code;
 
-    /* 读取电机实际位置 (mm → μm) */
+    /* 读取该臂电机实际位置 (mm → μm) */
     {
         float x_mm = 0.0f, y_mm = 0.0f, z_mm = 0.0f;
-        Production_Motor_GetPosition(MOTOR_AXIS_X, &x_mm);
-        Production_Motor_GetPosition(MOTOR_AXIS_Y, &y_mm);
-        Production_Motor_GetPosition(MOTOR_AXIS_Z, &z_mm);
+        Production_Motor_GetPosition(AxisOf(arm, MOTOR_AXIS_X1), &x_mm);
+        Production_Motor_GetPosition(AxisOf(arm, MOTOR_AXIS_Y1), &y_mm);
+        Production_Motor_GetPosition(AxisOf(arm, MOTOR_AXIS_Z1), &z_mm);
         pkt.x_um = (int32_t)(x_mm * 1000.0f);
         pkt.y_um = (int32_t)(y_mm * 1000.0f);
         pkt.z_um = (int32_t)(z_mm * 1000.0f);
@@ -283,7 +384,7 @@ HAL_StatusTypeDef Production_UART_SendStatus(
 
     return Production_UART_SendFrame(
         huart,
-        DEVICE_ADDRESS,
+        address,
         0,  /* 主动上报 seq=0 */
         CMD_UNSOLICITED_STATUS,
         (const uint8_t*)&pkt,
@@ -313,11 +414,12 @@ uint8_t Production_UART_MapSystemState(uint8_t sys_state) {
 
 HAL_StatusTypeDef Production_UART_SendSysState(
     UART_HandleTypeDef* huart,
+    uint8_t  address,
     uint8_t  sys_state,
     uint8_t  homed,
     uint16_t alarm_code
 ) {
     uint8_t state_code = Production_UART_MapSystemState(sys_state);
     uint8_t emergency  = (sys_state == SYS_STATE_ESTOP) ? 1 : 0;
-    return Production_UART_SendStatus(huart, state_code, homed, emergency, alarm_code);
+    return Production_UART_SendStatus(huart, address, state_code, homed, emergency, alarm_code);
 }

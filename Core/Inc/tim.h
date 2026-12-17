@@ -41,9 +41,13 @@ extern TIM_HandleTypeDef htim4;
 extern TIM_HandleTypeDef htim8;
 
 extern TIM_HandleTypeDef htim12;
+extern TIM_HandleTypeDef htim14;
 
 /* USER CODE BEGIN Private defines */
-
+/* 四代机新增 4 路 PUL 定时器句柄（手写，不经过 CubeMX；详见 S1） */
+extern TIM_HandleTypeDef htim13;
+extern TIM_HandleTypeDef htim16;
+extern TIM_HandleTypeDef htim17;
 /* USER CODE END Private defines */
 
 void MX_TIM1_Init(void);
@@ -51,11 +55,15 @@ void MX_TIM3_Init(void);
 void MX_TIM4_Init(void);
 void MX_TIM8_Init(void);
 void MX_TIM12_Init(void);
+void MX_TIM14_Init(void);
 
 void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 
 /* USER CODE BEGIN Prototypes */
-
+/* 四代机新增 4 路 PUL 定时器初始化（手写，定义在 tim.c 的 USER CODE BEGIN 0） */
+void MX_TIM13_Init(void);
+void MX_TIM16_Init(void);
+void MX_TIM17_Init(void);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

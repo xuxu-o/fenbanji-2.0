@@ -28,6 +28,7 @@
  */
 
 #include "uart_ring.h"  /* UART环形缓冲区接口头文件 */
+#include "production_uart.h" /* Heartbeat frame metadata for diagnostics */
 #include "string.h"     /* 字符串处理函数（strlen） */
 
 /*============================================================================*/
@@ -72,17 +73,17 @@ uint8_t uart_dma_buffer[128] = {0};
  * @brief   各UART端口的环形缓冲区大小定义
  * 
  * @details 环形缓冲区大小的选择考虑：
- *          - 256字节：足够容纳多帧协议数据（单帧最大64字节）
+ *          - USART2收发各1024字节：容纳多帧协议数据，缓解突发积压
  *          - 2的幂次：优化环形缓冲区的索引计算（使用位运算）
- *          - 内存占用：每个端口占用512字节（RX+TX）
- *          - 总内存占用：3个端口 × 512字节 = 1.5KB
+ *          - 内存占用：USART2 RX 1024字节 + TX 1024字节
+ *          - 环形缓冲池总内存占用：2048字节 = 2KB
  * 
  * @note    如果需要调整缓冲区大小，建议使用2的幂次（128/256/512/1024）
  *          过小：可能导致数据丢失（接收速度 > 处理速度）
- *          过大：浪费RAM资源（STM32F4总RAM约192KB）
+ *          过大：增加RAM占用，并可能增加积压时的排队延迟
  */
-#define USART2_RX_RING_SIZE   512    /* USART2 接收环形缓冲区大小（上位机通讯） */
-#define USART2_TX_RING_SIZE   512    /* USART2 发送环形缓冲区大小（上位机通讯） */
+#define USART2_RX_RING_SIZE   1024   /* USART2 接收环形缓冲区大小（上位机通讯） */
+#define USART2_TX_RING_SIZE   1024   /* USART2 发送环形缓冲区大小（上位机通讯） */
 
 /**
  * @brief   DMA单次发送的最大数据块大小
@@ -117,6 +118,36 @@ uint8_t uart_dma_buffer[128] = {0};
 extern DMA_HandleTypeDef hdma_usart2_rx;  /* USART2接收DMA句柄 */
 
 /*============================================================================*/
+/*                          链路诊断（仅观测，不改行为）                        */
+/*============================================================================*/
+/* Error counters are evidence for a time window, not proof of a hardware cause. */
+#if UART_RING_DIAG_ENABLE
+static volatile uint32_t s_err_cb_total = 0U;    /* ErrorCallback 触发总次数 */
+static volatile uint32_t s_err_fe = 0U;          /* 帧错误次数 */
+static volatile uint32_t s_err_ne = 0U;          /* 噪声错误次数 */
+static volatile uint32_t s_err_ore = 0U;         /* 溢出错误次数 */
+static volatile uint32_t s_err_pe = 0U;          /* 校验错误次数 */
+static volatile uint32_t s_err_dma = 0U;         /* DMA 错误次数 */
+static volatile uint32_t s_rx_restart_cnt = 0U;  /* 接收 DMA 重启次数 */
+static volatile uint32_t s_last_err_code = 0U;   /* 最近一次错误类型码 */
+static volatile uint32_t s_last_err_tick = 0U;   /* 最近一次错误滴答 */
+
+/* ponytail: bounded RAM only; overwritten records are reported on export. */
+static uart_diag_event_t s_trace[UART_DIAG_TRACE_CAPACITY];
+static uint32_t s_trace_total;
+static uint32_t s_trace_overwritten;
+static uint32_t s_reset_flags;
+static uint32_t s_last_rx_tick;
+static uint32_t s_last_hb_tick;
+static uint32_t s_last_tx_tick;
+static uint32_t s_last_task_tick;
+static uint32_t s_last_sample_tick;
+static uint8_t s_sample_started;
+static uint8_t s_wait_first_rx = 1U;
+static uint8_t s_trace_rx_recovery;
+#endif
+
+/*============================================================================*/
 /*                              数据结构定义                                   */
 /*============================================================================*/
 
@@ -144,16 +175,26 @@ typedef struct {
     /* ========== 接收环形缓冲区 ========== */
     struct rt_ringbuffer rx_rb;     /* 接收环形缓冲区控制块（RT-Thread实现） */
     uint8_t             *rx_pool;   /* 接收缓冲区内存池指针（指向uartX_rx_pool） */
-    uint16_t             rx_pool_len; /* 接收缓冲区内存池大小（256字节） */
+    uint16_t             rx_pool_len; /* 接收缓冲区内存池大小（字节） */
 
     /* ========== 发送环形缓冲区 ========== */
     struct rt_ringbuffer tx_rb;     /* 发送环形缓冲区控制块（RT-Thread实现） */
     uint8_t             *tx_pool;   /* 发送缓冲区内存池指针（指向uartX_tx_pool） */
-    uint16_t             tx_pool_len; /* 发送缓冲区内存池大小（256字节） */
+    uint16_t             tx_pool_len; /* 发送缓冲区内存池大小（字节） */
     
     /* ========== DMA发送相关 ========== */
     uint8_t              tx_dma_buf[UART_TX_DMA_CHUNK]; /* DMA发送临时缓冲区（128字节） */
     volatile uint8_t     tx_busy;   /* 发送忙标志：1=正在发送，0=空闲 */
+#if UART_RING_DIAG_ENABLE
+    uint32_t tx_total;
+    uint32_t tx_epoch;
+    uint32_t tx_dma_begin;
+    uint32_t tx_dma_end;
+    uint32_t tx_dma_epoch;
+    uint32_t tx_trace_begin;
+    uint32_t tx_trace_end;
+    uint32_t tx_trace_epoch;
+#endif
 } uart_ring_port_t;
 
 /*============================================================================*/
@@ -167,10 +208,8 @@ typedef struct {
  *          每个端口有独立的接收和发送缓冲池
  *
  * @note    内存分配：
- *          - UART4: 256 + 256 = 512字节（侧链或本地Shell）
- *          - USART1: 256 + 256 = 512字节（上位机通信）
- *          - USART6: 256 + 256 = 512字节（备用侧链口）
- *          - 总计：1.5KB RAM
+ *          - USART2: RX 1024 + TX 1024 = 2048字节（上位机通信）
+ *          - 环形缓冲池总计：2KB RAM
  *
  * @warning 这些数组必须是静态全局变量，因为：
  *          1. 生命周期需要贯穿整个程序运行期间
@@ -214,7 +253,10 @@ static uart_ring_port_t s_ports[] = {
         usart2_tx_pool,             /* 发送缓冲池 */
         sizeof(usart2_tx_pool),     /* 发送缓冲池大小 */
         {0},                        /* DMA发送缓冲区 */
-        0                           /* 发送忙标志 */
+        0,                          /* 发送忙标志 */
+#if UART_RING_DIAG_ENABLE
+        0, 0, 0, 0, 0, 0, 0, 0      /* Diagnostic TX stream positions */
+#endif
     },
 };
 
@@ -295,6 +337,176 @@ static inline void irq_unlock(uint32_t primask) {
     __set_PRIMASK(primask);  /* 恢复之前的中断状态 */
 }
 
+/* Caller holds irq_lock; the complete record is published before interrupts resume. */
+#if UART_RING_DIAG_ENABLE
+static void diag_append(uint16_t type, uint16_t source, const uint32_t *data) {
+    uart_diag_event_t *event = &s_trace[s_trace_total % UART_DIAG_TRACE_CAPACITY];
+    event->id = s_trace_total + 1U;
+    event->tick = HAL_GetTick();
+    event->type = type;
+    event->source = source;
+    memcpy(event->data, data, sizeof(event->data));
+    if (s_trace_total >= UART_DIAG_TRACE_CAPACITY) {
+        s_trace_overwritten++;
+    }
+    s_trace_total++;
+}
+
+static void diag_tx_discontinuity(uart_ring_port_t *p, uint16_t source,
+                                   uint32_t lost_bytes) {
+    uint32_t data[9] = {0};
+    p->tx_epoch++;
+    data[0] = lost_bytes;
+    data[1] = p->tx_epoch;
+    data[2] = p->tx_total;
+    diag_append(UART_DIAG_TX_DISCONTINUITY, source, data);
+}
+
+static void diag_tx_result(uart_ring_port_t *p, uint16_t type,
+                           uint16_t source, HAL_StatusTypeDef result) {
+    uint32_t data[9] = {0};
+    uint32_t primask = irq_lock();
+    data[0] = p->tx_dma_begin;
+    data[1] = p->tx_dma_end;
+    data[2] = p->tx_dma_epoch;
+    data[3] = (uint32_t)result;
+    data[4] = (uint32_t)rt_ringbuffer_data_len(&p->tx_rb);
+    data[5] = p->huart->gState;
+    data[6] = p->huart->RxState;
+    diag_append(type, source, data);
+    irq_unlock(primask);
+}
+
+/* Same HAL call as before; only observes its pre/post state and return value. */
+HAL_StatusTypeDef uart_ring_start_rx(UART_HandleTypeDef *huart, uint8_t *buffer,
+                                   uint16_t length, uart_diag_source_t source) {
+    uint32_t data[9] = {0};
+    HAL_StatusTypeDef result;
+    data[0] = HAL_GetTick();
+    data[2] = huart->RxState;
+    data[4] = huart->gState;
+    if (huart == &huart2 && source == UART_DIAG_SOURCE_INIT) {
+        s_reset_flags = RCC->RSR;
+    }
+    result = HAL_UARTEx_ReceiveToIdle_DMA(huart, buffer, length);
+    if (huart == &huart2 &&
+        (source != UART_DIAG_SOURCE_RX_EVENT || result != HAL_OK || s_trace_rx_recovery)) {
+        uint32_t primask = irq_lock();
+        if (result != HAL_OK) {
+            s_trace_rx_recovery = 1U;
+        }
+        data[1] = (uint32_t)result;
+        data[3] = huart->RxState;
+        data[5] = huart->gState;
+        if (huart->hdmarx != NULL) {
+            data[6] = huart->hdmarx->ErrorCode;
+            data[7] = __HAL_DMA_GET_COUNTER(huart->hdmarx);
+        }
+        data[8] = huart->ErrorCode;
+        diag_append(UART_DIAG_RX_START, (uint16_t)source, data);
+        irq_unlock(primask);
+    }
+    return result;
+}
+
+void uart_ring_diag_task_progress(void) {
+    uint32_t primask = irq_lock();
+    s_last_task_tick = HAL_GetTick();
+    irq_unlock(primask);
+}
+
+void uart_ring_diag_heartbeat(uint8_t address, uint16_t sequence, uint8_t command) {
+    uint32_t data[9] = {0};
+    uint32_t primask = irq_lock();
+    s_last_hb_tick = HAL_GetTick();
+    data[0] = ((uint32_t)address << 16) | sequence;
+    data[1] = s_last_rx_tick;
+    data[2] = s_last_task_tick;
+    data[3] = command;
+    diag_append(UART_DIAG_HEARTBEAT_RX, UART_DIAG_SOURCE_TASK, data);
+    s_trace_rx_recovery = 0U;
+    irq_unlock(primask);
+}
+
+void uart_ring_diag_sample(void) {
+    uint32_t data[9];
+    uint32_t primask = irq_lock();
+    uint32_t now = HAL_GetTick();
+    uart_ring_port_t *p = &s_ports[0];
+    if (s_sample_started && (uint32_t)(now - s_last_sample_tick) < 1000U) {
+        irq_unlock(primask);
+        return;
+    }
+    s_sample_started = 1U;
+    s_last_sample_tick = now;
+    data[0] = s_err_cb_total;
+    data[1] = s_err_fe;
+    data[2] = s_err_ne;
+    data[3] = s_err_ore;
+    data[4] = s_err_pe;
+    data[5] = s_err_dma;
+    data[6] = s_rx_restart_cnt;
+    data[7] = s_last_err_code;
+    data[8] = s_last_err_tick;
+    diag_append(UART_DIAG_COUNTERS, UART_DIAG_SOURCE_TASK, data);
+    data[0] = s_last_rx_tick;
+    data[1] = s_last_hb_tick;
+    data[2] = s_last_tx_tick;
+    data[3] = s_last_task_tick;
+    data[4] = p->huart->RxState;
+    data[5] = p->huart->gState;
+    data[6] = p->tx_busy;
+    data[7] = p->tx_epoch;
+    data[8] = (uint32_t)rt_ringbuffer_data_len(&p->rx_rb);
+    diag_append(UART_DIAG_PROGRESS, UART_DIAG_SOURCE_TASK, data);
+    irq_unlock(primask);
+}
+
+uint16_t uart_ring_get_trace(uint32_t after_id, uint32_t end_id,
+                             uart_diag_trace_page_t *page) {
+    uint32_t primask;
+    uint32_t cursor;
+    if (page == NULL) {
+        return 0U;
+    }
+    memset(page, 0, sizeof(*page));
+    primask = irq_lock();
+    page->version = UART_DIAG_TRACE_VERSION;
+    page->record_size = (uint8_t)sizeof(uart_diag_event_t);
+    page->now_tick = HAL_GetTick();
+    page->oldest_id = s_trace_total == 0U ? 0U :
+        (s_trace_total > UART_DIAG_TRACE_CAPACITY ?
+         s_trace_total - UART_DIAG_TRACE_CAPACITY + 1U : 1U);
+    page->end_id = (end_id == 0U || end_id > s_trace_total) ? s_trace_total : end_id;
+    page->overwritten = s_trace_overwritten;
+    page->reset_flags = s_reset_flags;
+    page->tx_epoch = s_ports[0].tx_epoch;
+    cursor = after_id;
+    if (after_id > s_trace_total || end_id > s_trace_total) {
+        page->flags |= UART_DIAG_TRACE_AHEAD;
+    }
+    if (page->oldest_id != 0U && cursor < page->oldest_id - 1U) {
+        if (after_id != 0U) {
+            page->flags |= UART_DIAG_TRACE_LOST;
+        }
+        cursor = page->oldest_id - 1U;
+    }
+    while (cursor < page->end_id && page->count < UART_DIAG_TRACE_PAGE_EVENTS) {
+        cursor++;
+        page->events[page->count++] = s_trace[(cursor - 1U) % UART_DIAG_TRACE_CAPACITY];
+    }
+    page->next_after = cursor;
+    irq_unlock(primask);
+    return (uint16_t)(32U + page->count * sizeof(uart_diag_event_t));
+}
+#else
+HAL_StatusTypeDef uart_ring_start_rx(UART_HandleTypeDef *huart, uint8_t *buffer,
+                                   uint16_t length, uart_diag_source_t source) {
+    (void)source;
+    return HAL_UARTEx_ReceiveToIdle_DMA(huart, buffer, length);
+}
+#endif
+
 /**
  * @brief   启动DMA发送（内部函数）
  * 
@@ -304,6 +516,7 @@ static inline void irq_unlock(uint32_t primask) {
  * @param   p   端口配置指针
  */
 static void uart_ring_kick_tx(uart_ring_port_t *p) {
+    HAL_StatusTypeDef result;
     /* 如果正在发送，直接返回，等待发送完成回调继续发送 */
     if (p->tx_busy) {
         return;
@@ -325,15 +538,28 @@ static void uart_ring_kick_tx(uart_ring_port_t *p) {
     }
     
     /* 从环形缓冲区取出数据到DMA发送缓冲区 */
+#if UART_RING_DIAG_ENABLE
+    p->tx_dma_begin = p->tx_total - (uint32_t)rt_ringbuffer_data_len(&p->tx_rb);
+    p->tx_dma_end = p->tx_dma_begin + (uint32_t)pending;
+    p->tx_dma_epoch = p->tx_epoch;
+#endif
     rt_ringbuffer_get(&p->tx_rb, p->tx_dma_buf, (rt_uint16_t)pending);
     irq_unlock(primask);
 
     /* 启动DMA发送 */
-    if (HAL_UART_Transmit_DMA(p->huart, p->tx_dma_buf, (uint16_t)pending) == HAL_OK) {
+    result = HAL_UART_Transmit_DMA(p->huart, p->tx_dma_buf, (uint16_t)pending);
+    if (result == HAL_OK) {
         p->tx_busy = 1;  /* 标记为发送中 */
     } else {
+#if UART_RING_DIAG_ENABLE
+        diag_tx_result(p, UART_DIAG_TX_FAILED, UART_DIAG_SOURCE_TX_KICK, result);
+#endif
         /* 发送启动失败，将数据重新放回缓冲区，避免数据丢失 */
         primask = irq_lock();
+#if UART_RING_DIAG_ENABLE
+        diag_tx_discontinuity(p, UART_DIAG_SOURCE_TX_KICK, 0U);
+        p->tx_total += (uint32_t)pending;
+#endif
         rt_ringbuffer_put_force(&p->tx_rb, p->tx_dma_buf, (rt_uint16_t)pending);
         irq_unlock(primask);
         p->tx_busy = 0;
@@ -411,10 +637,73 @@ HAL_StatusTypeDef uart_ring_write(UART_HandleTypeDef *huart, const uint8_t *data
 
     /* 将数据写入发送环形缓冲区（强制写入，满时覆盖旧数据） */
     uint32_t primask = irq_lock();
+#if UART_RING_DIAG_ENABLE
+    uint32_t pending = (uint32_t)rt_ringbuffer_data_len(&p->tx_rb);
+    if (pending + len > p->tx_pool_len) {
+        diag_tx_discontinuity(p, UART_DIAG_SOURCE_TASK,
+                              pending + len - p->tx_pool_len);
+    }
+    p->tx_total += len;
+#endif
     rt_ringbuffer_put_force(&p->tx_rb, data, len);
+#if UART_RING_DIAG_ENABLE
+    /* The host serializes trace requests. Suppress completion records for pure
+     * trace-reply chunks so exporting history does not overwrite unread history. */
+    if (len >= 11U && data[0] == 0xAAU && data[1] == 0x55U && data[6] == 0xF4U &&
+        len == 11U + data[7] + ((uint16_t)data[8] << 8)) {
+        p->tx_trace_begin = p->tx_total - len;
+        p->tx_trace_end = p->tx_total;
+        p->tx_trace_epoch = p->tx_epoch;
+    }
+    /* Record both legacy and combined heartbeat ranges for TX correlation. */
+    if (len >= 11U && data[0] == UART_FRAME_HEADER_1 && data[1] == UART_FRAME_HEADER_2 &&
+        data[8] == 0U &&
+        ((data[6] == (CMD_HEARTBEAT | 0x80U) && len == 17U && data[7] == 6U) ||
+         (data[6] == (CMD_HEARTBEAT_ALL | 0x80U) &&
+          len == UART_HEARTBEAT_ALL_PAYLOAD_LEN + 11U &&
+          data[7] == UART_HEARTBEAT_ALL_PAYLOAD_LEN))) {
+        uint32_t values[9] = {0};
+        values[0] = ((uint32_t)data[3] << 16) | data[4] | ((uint32_t)data[5] << 8);
+        values[1] = p->tx_total - len;
+        values[2] = p->tx_total;
+        values[3] = p->tx_epoch;
+        values[4] = data[6] & 0x7FU;
+        diag_append(UART_DIAG_HEARTBEAT_QUEUED, UART_DIAG_SOURCE_TASK, values);
+    }
+#endif
     irq_unlock(primask);
 
     /* 尝试启动DMA发送 */
+    uart_ring_kick_tx(p);
+    return HAL_OK;
+}
+
+/**
+ * @brief   尝试整帧入队，保留普通业务空间；不足时返回 HAL_BUSY，不覆盖旧数据
+ */
+HAL_StatusTypeDef uart_ring_try_write(UART_HandleTypeDef *huart, const uint8_t *data,
+                                     rt_uint16_t len, rt_uint16_t reserve) {
+    uart_ring_port_t *p = find_port(huart);
+    uint32_t primask;
+    rt_size_t written;
+    rt_size_t pending;
+    if (!p || !data || len == 0U || (uint32_t)len + reserve > p->tx_pool_len) {
+        return HAL_ERROR;
+    }
+    primask = irq_lock();
+    pending = rt_ringbuffer_data_len(&p->tx_rb);
+    if ((uint32_t)pending + len + reserve > p->tx_pool_len) {
+        irq_unlock(primask);
+        return HAL_BUSY;
+    }
+    written = rt_ringbuffer_put(&p->tx_rb, data, len);
+#if UART_RING_DIAG_ENABLE
+    p->tx_total += written;
+#endif
+    irq_unlock(primask);
+    if (written != len) {
+        return HAL_ERROR;
+    }
     uart_ring_kick_tx(p);
     return HAL_OK;
 }
@@ -460,11 +749,27 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
 
     /* 将接收到的数据推入环形缓冲区（强制写入，满时覆盖旧数据） */
     uint32_t primask = irq_lock();
+#if UART_RING_DIAG_ENABLE
+    {
+        uint32_t now = HAL_GetTick();
+        if (s_wait_first_rx || (uint32_t)(now - s_last_rx_tick) >= 3000U) {
+            uint32_t data[9] = {0};
+            data[0] = Size;
+            data[1] = huart->RxState;
+            data[2] = huart->ErrorCode;
+            data[3] = s_last_rx_tick;
+            diag_append(UART_DIAG_RX_RESUMED, UART_DIAG_SOURCE_RX_EVENT, data);
+            s_wait_first_rx = 0U;
+            s_trace_rx_recovery = 1U;
+        }
+        s_last_rx_tick = now;
+    }
+#endif
     rt_ringbuffer_put_force(&p->rx_rb, p->dma_rx_buf, Size);
     irq_unlock(primask);
 
     /* 重新启动DMA接收，准备接收下一帧数据 */
-    HAL_UARTEx_ReceiveToIdle_DMA(huart, p->dma_rx_buf, p->dma_rx_len);
+    uart_ring_start_rx(huart, p->dma_rx_buf, p->dma_rx_len, UART_DIAG_SOURCE_RX_EVENT);
     __HAL_DMA_DISABLE_IT(p->hdma_rx, DMA_IT_HT);  /* 禁用半传输中断 */
 }
 
@@ -480,10 +785,22 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
  */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
     uart_ring_port_t *p = find_port(huart);
+    HAL_StatusTypeDef result;
     if (!p) return;
 
     /* 检查发送缓冲区是否还有待发送数据 */
     uint32_t primask = irq_lock();
+#if UART_RING_DIAG_ENABLE
+    s_last_tx_tick = HAL_GetTick();
+    if (!(p->tx_trace_end != p->tx_trace_begin &&
+          p->tx_dma_epoch == p->tx_trace_epoch &&
+          (uint32_t)(p->tx_dma_begin - p->tx_trace_begin) <
+              (uint32_t)(p->tx_trace_end - p->tx_trace_begin) &&
+          (uint32_t)(p->tx_dma_end - p->tx_trace_begin) <=
+              (uint32_t)(p->tx_trace_end - p->tx_trace_begin))) {
+        diag_tx_result(p, UART_DIAG_TX_COMPLETE, UART_DIAG_SOURCE_TX_CHAIN, HAL_OK);
+    }
+#endif
     rt_size_t pending = rt_ringbuffer_data_len(&p->tx_rb);
     
     /* 限制单次发送大小 */
@@ -499,13 +816,25 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart) {
     }
 
     /* 取出数据继续发送 */
+#if UART_RING_DIAG_ENABLE
+    p->tx_dma_begin = p->tx_total - (uint32_t)rt_ringbuffer_data_len(&p->tx_rb);
+    p->tx_dma_end = p->tx_dma_begin + (uint32_t)pending;
+    p->tx_dma_epoch = p->tx_epoch;
+#endif
     rt_ringbuffer_get(&p->tx_rb, p->tx_dma_buf, (rt_uint16_t)pending);
     irq_unlock(primask);
 
     /* 启动下一次DMA发送 */
-    if (HAL_UART_Transmit_DMA(huart, p->tx_dma_buf, (uint16_t)pending) == HAL_OK) {
+    result = HAL_UART_Transmit_DMA(huart, p->tx_dma_buf, (uint16_t)pending);
+    if (result == HAL_OK) {
         p->tx_busy = 1;
     } else {
+#if UART_RING_DIAG_ENABLE
+        diag_tx_result(p, UART_DIAG_TX_FAILED, UART_DIAG_SOURCE_TX_CHAIN, result);
+        primask = irq_lock();
+        diag_tx_discontinuity(p, UART_DIAG_SOURCE_TX_CHAIN, (uint32_t)pending);
+        irq_unlock(primask);
+#endif
         p->tx_busy = 0;  /* 发送失败，标记为空闲 */
     }
 }
@@ -528,10 +857,76 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
     uart_ring_port_t *p = find_port(huart);
     if (!p) return;
 
+    /* ===== 诊断计数（仅观测，不改行为） ===== */
+#if UART_RING_DIAG_ENABLE
+    {
+        uint32_t primask = irq_lock();
+        uint32_t code = huart->ErrorCode;
+        s_err_cb_total++;
+        s_last_err_code = code;
+        s_last_err_tick = HAL_GetTick();
+        if (code & HAL_UART_ERROR_FE)  { s_err_fe++;  }
+        if (code & HAL_UART_ERROR_NE)  { s_err_ne++;  }
+        if (code & HAL_UART_ERROR_ORE) { s_err_ore++; }
+        if (code & HAL_UART_ERROR_PE)  { s_err_pe++;  }
+        if (code & HAL_UART_ERROR_DMA) { s_err_dma++; }
+        {
+            uint32_t data[9] = {0};
+            data[0] = code;
+            data[1] = huart->RxState;
+            data[2] = huart->gState;
+            data[3] = p->tx_busy;
+            data[4] = s_last_rx_tick;
+            data[5] = s_last_hb_tick;
+            data[6] = s_last_tx_tick;
+            data[7] = s_last_task_tick;
+            data[8] = p->tx_epoch;
+            diag_append(UART_DIAG_ERROR, UART_DIAG_SOURCE_ERROR, data);
+        }
+        s_wait_first_rx = 1U;
+        s_trace_rx_recovery = 1U;
+        if (p->tx_busy) {
+            diag_tx_discontinuity(p, UART_DIAG_SOURCE_ERROR, 0U);
+        }
+        irq_unlock(primask);
+    }
+#endif
+
     /* 错误中止后发送可能挂起，复位忙标志避免发送链永久阻塞 */
     p->tx_busy = 0;
 
     /* 重新启动空闲中断DMA接收，恢复接收链 */
-    HAL_UARTEx_ReceiveToIdle_DMA(huart, p->dma_rx_buf, p->dma_rx_len);
+    uart_ring_start_rx(huart, p->dma_rx_buf, p->dma_rx_len, UART_DIAG_SOURCE_ERROR);
     __HAL_DMA_DISABLE_IT(p->hdma_rx, DMA_IT_HT);  /* 禁用半传输中断 */
+
+    /* 诊断：记录一次接收链重启 */
+#if UART_RING_DIAG_ENABLE
+    s_rx_restart_cnt++;
+#endif
 }
+
+/**
+ * @brief   读取 USART2 链路诊断快照（纯只读，不影响通讯行为）
+ */
+#if UART_RING_DIAG_ENABLE
+HAL_StatusTypeDef uart_ring_get_diag(uart_ring_diag_t *diag) {
+    if (diag == NULL) {
+        return HAL_ERROR;
+    }
+
+    /* 关中断读取，保证 32 位读在多任务/中断下的一致性 */
+    uint32_t primask = irq_lock();
+    diag->err_cb_total    = s_err_cb_total;
+    diag->err_fe          = s_err_fe;
+    diag->err_ne          = s_err_ne;
+    diag->err_ore         = s_err_ore;
+    diag->err_pe          = s_err_pe;
+    diag->err_dma         = s_err_dma;
+    diag->rx_restart_cnt  = s_rx_restart_cnt;
+    diag->last_err_code   = s_last_err_code;
+    diag->last_err_tick   = s_last_err_tick;
+    irq_unlock(primask);
+
+    return HAL_OK;
+}
+#endif

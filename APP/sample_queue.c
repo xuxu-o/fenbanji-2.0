@@ -363,8 +363,12 @@ uint8_t SampleQueue_FindNextSample(
      * 这里用 current_y_mm 直接筛，不再重新按时间推导，
      * 前提是外层状态机每轮已先调用 AdvancePendingToNow() 做过统一推进。 */
     uint8_t best_index = 0xFF;
-    /* 选样口径：最接近出口（Y最大）的最优先（流向 Y-→Y+，判定收口在 intercept_calculator） */
-    float best_y = SORTING_AREA_Y_MIN - 1.0f;
+    /* 选样口径：最接近出口（Y最大）的最优先（流向 Y-→Y+，判定收口在 intercept_calculator）
+     * 初始基准取极小哨兵值：区外样品（Y为负）也能参与比较，
+     * 保证“未进分拣区即可选中、机械手提前到拦截点等待”的预置位策略真正生效。
+     * 注意：不能用 SORTING_AREA_Y_MIN-1，入口边界为0时基准=-1，
+     * 会把 Y<-1 的区外样品全部挡在选样之外 */
+    float best_y = -1.0e9f;
 
     for (uint8_t i = 0; i < snapshot_count; i++) {
         /* 只处理待处理状态的样品 */
@@ -391,6 +395,87 @@ uint8_t SampleQueue_FindNextSample(
     }
 
     return best_index;
+}
+
+/**
+  * @brief  按 Y 从大到小列出全部可处理（PENDING 且未出区）候选的逻辑索引
+  * @note   2026-11-12 P4 准入调度新增。只做取数与排序，**不知情跨臂判据**。
+  *         过滤口径与 SampleQueue_FindNextSample 一致：只认 SAMPLE_STATUS_PENDING、
+  *         跳过已出区料（y > SORTING_AREA_Y_MAX）。
+  * @note   与 FindNextSample 的差别仅在「返回全部候选且按 Y 降序」，
+  *         供上层逐个过可行性判据（准入门禁），命中第一个即可起步。
+  * @note   排序键用 current_y_mm（外层每轮已先调 AdvancePendingToNow 推进到当前时刻）。
+  *         Y 大 = 靠近出口 = 剩余时间少 → 优先尝试。
+  */
+uint8_t SampleQueue_GetPendingByYDesc(
+    const SampleQueue_t* queue,
+    uint8_t* out_idx,
+    uint8_t max_cnt
+) {
+    if (queue == NULL || out_idx == NULL || max_cnt == 0U) {
+        return 0U;
+    }
+
+    /* ========== 阶段1：快照读取（加锁） ========== */
+    uint8_t snapshot_count;
+    SampleData_t snapshot[SAMPLE_QUEUE_SIZE];
+
+    taskENTER_CRITICAL();
+    snapshot_count = queue->count;
+    if (snapshot_count == 0U) {
+        taskEXIT_CRITICAL();
+        return 0U;
+    }
+    for (uint8_t i = 0; i < snapshot_count; i++) {
+        uint8_t actual_index = (queue->head + i) % SAMPLE_QUEUE_SIZE;
+        memcpy(&snapshot[i], &queue->items[actual_index], sizeof(SampleData_t));
+    }
+    taskEXIT_CRITICAL();
+
+    /* ========== 阶段2：浮点筛选 + 插入排序（无锁，基于快照） ==========
+     * 候选数最多 SAMPLE_QUEUE_SIZE(24)，插入排序 O(n^2) 完全够用，
+     * 且避免引入 qsort 及其比较回调的额外依赖。
+     * 排序键：current_y_mm 降序（Y 大 = 靠近出口 = 剩余时间少 = 优先尝试） */
+    uint8_t cand_idx[SAMPLE_QUEUE_SIZE];
+    float    cand_y[SAMPLE_QUEUE_SIZE];
+    uint8_t cand_count = 0U;
+
+    for (uint8_t i = 0; i < snapshot_count; i++) {
+        if (snapshot[i].status != SAMPLE_STATUS_PENDING) {
+            continue;
+        }
+        /* 已离开分拣区域的料不再作为候选（与 FindNextSample 同口径） */
+        if (Intercept_ShouldDiscard(snapshot[i].current_y_mm)) {
+            continue;
+        }
+        if (cand_count >= (uint8_t)SAMPLE_QUEUE_SIZE) {
+            break;
+        }
+        cand_idx[cand_count] = i;              /* 逻辑索引 = 相对 head 的偏移 */
+        cand_y[cand_count]  = snapshot[i].current_y_mm;
+        cand_count++;
+    }
+
+    /* 插入排序：按 Y 降序 */
+    for (uint8_t i = 1U; i < cand_count; i++) {
+        uint8_t key_idx = cand_idx[i];
+        float    key_y  = cand_y[i];
+        uint8_t j = i;
+        while (j > 0U && cand_y[j - 1U] < key_y) {
+            cand_idx[j] = cand_idx[j - 1U];
+            cand_y[j]  = cand_y[j - 1U];
+            j--;
+        }
+        cand_idx[j] = key_idx;
+        cand_y[j]  = key_y;
+    }
+
+    uint8_t out_count = (cand_count < max_cnt) ? cand_count : max_cnt;
+    for (uint8_t i = 0; i < out_count; i++) {
+        out_idx[i] = cand_idx[i];
+    }
+
+    return out_count;
 }
 
 /**

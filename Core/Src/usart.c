@@ -22,6 +22,7 @@
 
 /* USER CODE BEGIN 0 */
 #include "mydefine.h"
+#include "uart_ring.h"
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart2;
@@ -69,7 +70,8 @@ void MX_USART2_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, uart2_rx_dma_buffer, sizeof(uart2_rx_dma_buffer));
+  uart_ring_start_rx(&huart2, uart2_rx_dma_buffer, sizeof(uart2_rx_dma_buffer),
+                     UART_DIAG_SOURCE_INIT);
   __HAL_DMA_DISABLE_IT(&hdma_usart2_rx, DMA_IT_HT);
   /* USER CODE END USART2_Init 2 */
 

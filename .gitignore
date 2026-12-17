@@ -1,0 +1,43 @@
+# MDK-ARM / Keil 编译产物
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.map
+*.lst
+*.htm
+*.lnp
+*.iex
+*.bak
+*.dep
+*.uvguix.*
+*.uvoptx
+*.dbgconf
+*.sct
+*.plg
+*.htm
+*.build_log.htm
+*.lst
+
+# MDK-ARM 输出目录
+MDK-ARM/fenbanji2.0_test1/
+MDK-ARM/DebugConfig/
+MDK-ARM/RTE/
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.uvoptx
+
+# 编辑器/系统文件
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# 日志/临时
+*.log
+*.tmp
+
+# WorkBuddy 项目数据（不随项目上传）
+.workbuddy/

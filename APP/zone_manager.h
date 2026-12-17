@@ -5,29 +5,25 @@
   ******************************************************************************
   * @attention
   *
-  * 本模块管理8个分拣区域（6样品区 + 2海绵膜区）：
-  * - 区域坐标配置
-  * - 海绵膜区域映射
-  * - 满框事件处理（通过第二下位机光电传感器触发）
+  * 本模块管理分拣区域（6样品区 + 1珍珠棉区，ID=8预留）：
+  * - 区域坐标配置（一个 zone_id 对应一个固定放置点，动态规划已移除）
+  * - 珍珠棉区域映射（每臂 6 个样品区共用本臂唯一棉区 ID=7）
+  * - 满框事件处理入口（旧暂停链已废弃，当前满框语义是「接着抓」）
   *
-  * 区域布局：
-  *   左侧(X=+550)        右侧(X=-550)
-  *   ┌───┐               ┌───┐
-  *   │ 1 │ Y=+825        │ 4 │
-  *   ├───┤               ├───┤
-  *   │ 2 │ Y=+275        │ 5 │
-  *   ├───┤               ├───┤
-  *   │ 3 │ Y=-275        │ 6 │
-  *   ├───┤               ├───┤
-  *   │膜A│ Y=-825        │膜B│
-  *   └───┘               └───┘
+  * 区域坐标（机台系，mm，与 zone_manager.c 数组一致）：
+  *   区域1 (660, 0)     区域2 (660, 500)     区域3 (660, 760)
+  *   区域4 (960, 0)     区域5 (960, 410)     区域6 (960, 760)
+  *   珍珠棉 (660, 250)   ID=7
+  *
+  *   注：2026-10-20 区域2 与珍珠棉坐标互换（原区域2=660,250；原珍珠棉=660,760），
+  *       随后区域2 与区域3 坐标互换（区域2=660,500；区域3=660,760）。
   *
   ******************************************************************************
   */
-/* zone_manager 很薄，但它承担的是“区域语义”这一层：
- * - 维护区域中心点和珍珠棉映射
- * - 把 rival_protocol 传回来的 motor_id/zone_id 翻译成状态机暂停动作
- * 所以它更像配置和语义桥，不是复杂业务状态机。 */
+/* zone_manager 很薄，只承担「区域配置」这一层：
+ * - 按臂维护各 8 个区域的中心点与珍珠棉映射（编译期常量表 + 运行时副本）
+ * - 提供 (arm, zone_id) 复合寻址接口，编号空间仍是本臂本地 1~8
+ * 满框暂停/跳棉是随第二下位机一起拆掉的旧链，本模块不再翻译任何暂停动作。 */
 
 #ifndef __ZONE_MANAGER_H__
 #define __ZONE_MANAGER_H__
@@ -48,44 +44,45 @@ extern "C" {
 void ZoneManager_Init(void);
 
 /**
-  * @brief  获取区域配置
-  * @param  zone_id: 区域ID (1-8)
+  * @brief  获取指定臂的区域配置
+  * @param  arm: 机械臂编号 0=臂1 / 1=臂2
+  * @param  zone_id: 本臂区域ID (1-8)
   * @param  config: 输出区域配置指针
-  * @retval 0=成功, 1=无效区域ID
+  * @retval 0=成功, 1=arm 越界或区域ID无效
   */
-uint8_t ZoneManager_GetZoneConfig(uint8_t zone_id, ZoneConfig_t* config);
+uint8_t ZoneManager_GetZoneConfig(uint8_t arm, uint8_t zone_id, ZoneConfig_t* config);
 
 /**
-  * @brief  获取区域中心坐标
-  * @param  zone_id: 区域ID (1-8)
-  * @param  x: 输出X坐标指针
-  * @param  y: 输出Y坐标指针
-  * @retval 0=成功, 1=无效区域ID
+  * @brief  获取指定臂的区域中心坐标
+  * @param  arm: 机械臂编号 0=臂1 / 1=臂2
+  * @param  zone_id: 本臂区域ID (1-8)
+  * @param  x: 输出X坐标指针 (float, mm，机台系)
+  * @param  y: 输出Y坐标指针 (float, mm，机台系)
+  * @retval 0=成功, 1=arm 越界或区域ID无效
   */
-uint8_t ZoneManager_GetZonePosition(uint8_t zone_id, int16_t* x, int16_t* y);
+uint8_t ZoneManager_GetZonePosition(uint8_t arm, uint8_t zone_id, float* x, float* y);
 
 /**
-  * @brief  处理区域满框事件（传感器触发入口）
+  * @brief  [已废弃] 旧 0x77 侧链的满框暂停入口，保留带 arm 的签名
   *
-  * @note   工作流程：
-  * @note   1. 第二下位机光电传感器检测到满框 (sensor.c)
-  * @note   2. 第二下位机发送0x77传感器触发 (protocol.c)
-  * @note   3. 主控收到0x77后调用此函数 (main.c:306)
-  * @note   4. 内部调用SortingStateMachine_Pause()触发暂停
-  * @note   5. 状态机自动回零后上报0xBB暂停状态
-  * @note   6. 上位机收到0xBB后暂停UI
+  * @note   四代机当前满框语义是「接着抓」：PLACE 复测堆高 ≤ 本臂 `g_zcfg[].stack_alarm_mm`
+  *         只触发红灯/蜂鸣 60s 窗口 + 0xFE 事件上报，**不暂停、不回零、不跳棉**。
+  *         暂停/跳棉/回零/0xBB 是随第二下位机一起拆掉的旧链，本函数全工程无调用点。
+  *         保留签名仅为兼容旧接口与满足按臂寻址（S9.6），不要在业务链里调用。
   *
-  * @param  zone_id: 满框区域ID (1-8，对应motor_id)
+  * @param  arm: 触发臂 0=臂1 / 1=臂2（保留参数，当前未使用）
+  * @param  zone_id: 满框区域ID（保留参数，当前未使用）
   * @retval 无
   */
-void ZoneManager_HandleFullEvent(uint8_t zone_id);
+void ZoneManager_HandleFullEvent(uint8_t arm, uint8_t zone_id);
 
 /**
-  * @brief  获取对应的海绵膜区域ID
+  * @brief  获取指定臂某样品区对应的海绵膜区域ID
+  * @param  arm: 机械臂编号 0=臂1 / 1=臂2
   * @param  zone_id: 样品区域ID (1-6)
-  * @retval 海绵膜区域ID (7或8)，无效区域返回0
+  * @retval 本臂海绵膜区域ID (7)，arm 越界或区域无效返回 0
   */
-uint8_t ZoneManager_GetFoamZone(uint8_t zone_id);
+uint8_t ZoneManager_GetFoamZone(uint8_t arm, uint8_t zone_id);
 
 /**
   * @brief  检查区域ID是否有效（样品区域）

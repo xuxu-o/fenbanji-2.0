@@ -18,6 +18,11 @@
 #include "usart.h"
 #include "ringbuffer.h"
 
+/* Set to 1 when RS485 diagnostics are needed; normal firmware keeps them off. */
+#ifndef UART_RING_DIAG_ENABLE
+#define UART_RING_DIAG_ENABLE 0
+#endif
+
 /*============================================================================*/
 /*                              函数声明                                       */
 /*============================================================================*/
@@ -85,6 +90,9 @@ rt_size_t uart_ring_getchar(UART_HandleTypeDef *huart, uint8_t *ch);
  *          HAL_ERROR: 参数错误
  */
 HAL_StatusTypeDef uart_ring_write(UART_HandleTypeDef *huart, const uint8_t *data, rt_uint16_t len);
+/* Optional telemetry: never overwrite queued traffic; reserve space for command replies. */
+HAL_StatusTypeDef uart_ring_try_write(UART_HandleTypeDef *huart, const uint8_t *data,
+                                     rt_uint16_t len, rt_uint16_t reserve);
 
 /**
  * @brief   通过指定UART发送字符串（非阻塞）
@@ -96,5 +104,101 @@ HAL_StatusTypeDef uart_ring_write(UART_HandleTypeDef *huart, const uint8_t *data
  *          HAL_ERROR: 参数错误
  */
 HAL_StatusTypeDef uart_ring_write_str(UART_HandleTypeDef *huart, const char *str);
+
+/*----------------------------------------------------------------------------*/
+/*                         诊断相关（仅观测，不改行为）                          */
+/*----------------------------------------------------------------------------*/
+
+/**
+ * @brief   UART 链路诊断快照（只读，供上位机/本地排查 RS485 断链用）
+ *
+ * @details 累计计数只提供排查线索；逐次恢复过程通过事件查询读取。
+ */
+typedef struct {
+    uint32_t err_cb_total;      /**< ErrorCallback 累计触发次数 */
+    uint32_t err_fe;            /**< 帧错误(FE)次数：自动方向切换毛刺的典型表现 */
+    uint32_t err_ne;            /**< 噪声错误(NE)次数 */
+    uint32_t err_ore;           /**< 溢出错误(ORE)次数 */
+    uint32_t err_pe;            /**< 校验错误(PE)次数 */
+    uint32_t err_dma;           /**< DMA 错误次数 */
+    uint32_t rx_restart_cnt;    /**< 错误回调中的接收 DMA 重启尝试次数，不代表成功 */
+    uint32_t last_err_code;     /**< 最近一次错误类型码（huart->ErrorCode 原始值） */
+    uint32_t last_err_tick;     /**< 最近一次错误触发的系统滴答（HAL_GetTick） */
+} uart_ring_diag_t;
+
+/**
+ * @brief   读取 USART2（上位机通讯口）的链路诊断快照
+ * @param   diag  输出结构体指针（调用方提供）
+ * @return  HAL_OK 成功；参数为空返回 HAL_ERROR
+ * @note    纯只读，不影响通讯行为
+ */
+#if UART_RING_DIAG_ENABLE
+HAL_StatusTypeDef uart_ring_get_diag(uart_ring_diag_t *diag);
+#endif
+
+/* 0x74/F4: bounded RAM history. All wire integers are little-endian. */
+#define UART_DIAG_TRACE_CAPACITY    256U
+#define UART_DIAG_TRACE_PAGE_EVENTS 2U
+#define UART_DIAG_TRACE_VERSION     1U
+#define UART_DIAG_TRACE_LOST        0x01U
+#define UART_DIAG_TRACE_AHEAD       0x02U
+
+typedef enum {
+    UART_DIAG_COUNTERS = 1,
+    UART_DIAG_PROGRESS,
+    UART_DIAG_ERROR,
+    UART_DIAG_RX_START,
+    UART_DIAG_RX_RESUMED,
+    UART_DIAG_HEARTBEAT_RX,
+    UART_DIAG_HEARTBEAT_QUEUED,
+    UART_DIAG_TX_COMPLETE,
+    UART_DIAG_TX_FAILED,
+    UART_DIAG_TX_DISCONTINUITY
+} uart_diag_event_type_t;
+
+typedef enum {
+    UART_DIAG_SOURCE_INIT = 0,
+    UART_DIAG_SOURCE_RX_EVENT,
+    UART_DIAG_SOURCE_ERROR,
+    UART_DIAG_SOURCE_TASK,
+    UART_DIAG_SOURCE_TX_KICK,
+    UART_DIAG_SOURCE_TX_CHAIN
+} uart_diag_source_t;
+
+typedef struct {
+    uint32_t id;
+    uint32_t tick;
+    uint16_t type;
+    uint16_t source;
+    uint32_t data[9];
+} uart_diag_event_t; /* 48 bytes */
+
+typedef struct {
+    uint8_t version;
+    uint8_t record_size;
+    uint8_t count;
+    uint8_t flags;
+    uint32_t now_tick;
+    uint32_t oldest_id;
+    uint32_t end_id;       /* Fixed export boundary; echo in subsequent requests. */
+    uint32_t next_after;   /* Exclusive cursor for the next page. */
+    uint32_t overwritten;
+    uint32_t reset_flags;  /* RCC->RSR captured before main clears reset flags. */
+    uint32_t tx_epoch;     /* Changes when TX byte-position association is lost. */
+    uart_diag_event_t events[UART_DIAG_TRACE_PAGE_EVENTS];
+} uart_diag_trace_page_t; /* 32-byte header + at most 2 records = 128 bytes */
+
+typedef char uart_diag_event_size_check[(sizeof(uart_diag_event_t) == 48U) ? 1 : -1];
+typedef char uart_diag_page_size_check[(sizeof(uart_diag_trace_page_t) == 128U) ? 1 : -1];
+
+HAL_StatusTypeDef uart_ring_start_rx(UART_HandleTypeDef *huart, uint8_t *buffer,
+                                   uint16_t length, uart_diag_source_t source);
+#if UART_RING_DIAG_ENABLE
+void uart_ring_diag_sample(void);
+void uart_ring_diag_task_progress(void);
+void uart_ring_diag_heartbeat(uint8_t address, uint16_t sequence, uint8_t command);
+uint16_t uart_ring_get_trace(uint32_t after_id, uint32_t end_id,
+                             uart_diag_trace_page_t *page);
+#endif
 
 #endif /* __UART_RING_H__ */

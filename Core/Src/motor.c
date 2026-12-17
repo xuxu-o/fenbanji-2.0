@@ -3,9 +3,9 @@
  ******************************************************************************
  * @file           : motor.c
  * @brief          : 电机控制模块实现
- *                   X轴: TIM4_CH3 (PB8, APB1 定时器 200MHz)
- *                   Y轴: TIM8_CH1 (PC6, APB2 定时器 200MHz, Y1/Y2脉冲硬件并联)
- *                   Z轴: TIM1_CH2 (PA9, APB2 定时器 200MHz)
+ *                   臂1 X=PB8/TIM16_CH1  Y=PC6/TIM8_CH1  Z=PB0/TIM3_CH3
+ *                   臂2 X=PB9/TIM17_CH1  Y=PF8/TIM13_CH1 Z=PF9/TIM14_CH1
+ *                   传送带 PD12/TIM4_CH1（无 UPDATE 中断，不占轴回调）
  ******************************************************************************
  */
 /* USER CODE END Header */
@@ -13,13 +13,18 @@
 /* Includes ------------------------------------------------------------------*/
 #include "motor.h"
 #include "xl9555_output.h"
+#include "stack_diag.h"
+#include "sorting_state_machine.h"
 #include <math.h>
 
 /* External variables --------------------------------------------------------*/
-extern TIM_HandleTypeDef htim1;
-extern TIM_HandleTypeDef htim4;
-extern TIM_HandleTypeDef htim8;
 extern TIM_HandleTypeDef htim3;
+extern TIM_HandleTypeDef htim4;   /* 传送带 TIM4_CH1 / PD12 */
+extern TIM_HandleTypeDef htim8;
+extern TIM_HandleTypeDef htim13;
+extern TIM_HandleTypeDef htim14;
+extern TIM_HandleTypeDef htim16;
+extern TIM_HandleTypeDef htim17;
 
 /* Private types -------------------------------------------------------------*/
 
@@ -34,24 +39,58 @@ typedef struct {
     uint32_t tim_clk;           /**< 定时器时钟频率(Hz) */
 } Axis_Config_t;
 
+/** XL9555 输出方向位（port: 0=第一片 1=第二片；pin: 丝印 P0x/P1x 的低位号） */
+typedef struct {
+    uint8_t port;
+    uint8_t pin;
+} DirPin_t;
+
 /* Private variables ---------------------------------------------------------*/
 
 /**
-  * @brief  轴配置表
-  * @note   方向控制已迁移至XL9555扩展芯片（I2C），不再使用GPIO方向引脚
-  *         AXIS_X: TIM4_CH3 (PB8脉冲)
-  *         AXIS_Y: TIM8_CH1 (PC6脉冲, Y1/Y2两驱动器硬件并联)
-  *         AXIS_Z: TIM1_CH2 (PA9脉冲)
-  *         EN引脚已废弃（始终使能），srv_port/srv_pin保留结构体兼容性但不被使用
+  * @brief  六轴配置表（四代机：一条轴一个独立定时器，无并联、无使能线）
+  * @note   方向控制走 XL9555 扩展芯片（I2C），DIR 位见 s_axis_dir[]。
+  *         srv_port/srv_pin 仅为结构体兼容保留，不被使用。
   */
 static const Axis_Config_t axis_config[AXIS_COUNT] = {
-    /* AXIS_X: TIM4 (APB1, 200MHz) */
-    {NULL, 0, &htim4, TIM_CHANNEL_3, MOTOR_TIM_APB1_CLK},
-    /* AXIS_Y: TIM8 (APB2, 200MHz)，PC6单路输出，双驱动器脉冲并联 */
-    {NULL, 0, &htim8, TIM_CHANNEL_1, MOTOR_TIM_APB2_CLK},
-    /* AXIS_Z: TIM1 (APB2, 200MHz) */
-    {NULL, 0, &htim1, TIM_CHANNEL_2, MOTOR_TIM_APB2_CLK}
+    /* 臂1 X：PB8  / TIM16_CH1 (APB2) */
+    {NULL, 0, &htim16, TIM_CHANNEL_1, MOTOR_TIM_APB2_CLK},
+    /* 臂1 Y：PC6  / TIM8_CH1  (APB2) */
+    {NULL, 0, &htim8,  TIM_CHANNEL_1, MOTOR_TIM_APB2_CLK},
+    /* 臂1 Z：PB0  / TIM3_CH3  (APB1) */
+    {NULL, 0, &htim3,  TIM_CHANNEL_3, MOTOR_TIM_APB1_CLK},
+    /* 臂2 X：PB9  / TIM17_CH1 (APB2) */
+    {NULL, 0, &htim17, TIM_CHANNEL_1, MOTOR_TIM_APB2_CLK},
+    /* 臂2 Y：PF8  / TIM13_CH1 (APB1) */
+    {NULL, 0, &htim13, TIM_CHANNEL_1, MOTOR_TIM_APB1_CLK},
+    /* 臂2 Z：PF9 / TIM14_CH1 (APB1) */
+    {NULL, 0, &htim14, TIM_CHANNEL_1, MOTOR_TIM_APB1_CLK}
 };
+
+/** 六轴 DIR 静态表：DIR 序号与 PUL 序号一致。
+ *  丝印无 P08/P09，故 P10~P17 从 bit8 起跳号（如 P13=(1<<11)、P17=(1<<15)）。
+ *  X1 P017 / X2 P016 / Y1 P005 / Y2 P004 / Z1 P001 / Z2 P002 */
+static const DirPin_t s_axis_dir[AXIS_COUNT] = {
+    [AXIS_X1] = {1U, 7U},
+    [AXIS_Y1] = {0U, 5U},
+    [AXIS_Z1] = {0U, 1U},
+    [AXIS_X2] = {1U, 6U},
+    [AXIS_Y2] = {0U, 4U},
+    [AXIS_Z2] = {0U, 2U}
+};
+
+static inline uint8_t IsXAxis(Axis_ID_t axis) { return (axis == AXIS_X1) || (axis == AXIS_X2); }
+static inline uint8_t IsYAxis(Axis_ID_t axis) { return (axis == AXIS_Y1) || (axis == AXIS_Y2); }
+static inline uint8_t IsZAxis(Axis_ID_t axis) { return (axis == AXIS_Z1) || (axis == AXIS_Z2); }
+
+/** 把已确定的方向电平写到该轴自己的 XL9555 DIR 位。
+ *  @retval HAL_OK 写入并回读校验成功；否则方向未确认，禁止发脉冲 */
+static HAL_StatusTypeDef Axis_WriteDirPin(Axis_ID_t axis, GPIO_PinState state) {
+    if (axis < AXIS_COUNT) {
+        return XL9555_Output_WritePin(s_axis_dir[axis].port, s_axis_dir[axis].pin, state);
+    }
+    return HAL_ERROR;
+}
 
 /** 轴句柄数组（运行时状态） */
 static Motor_HandleTypeDef axes[AXIS_COUNT];
@@ -61,9 +100,14 @@ static void (*axis_callbacks[AXIS_COUNT])(Axis_ID_t);
 
 /** 轴速度数组（RPM） */
 static uint16_t axis_rpm[AXIS_COUNT];
+/* An emergency stop during a blocking direction write invalidates that start. */
+static volatile uint32_t axis_stop_epoch[AXIS_COUNT];
 
-/** 轴加减速增强标志（按距选速：长距运动加减速×2，与速度同步生效） */
+/** 轴加减速增强标志（按距选速：长距运动加减速×1.5，与速度同步生效） */
 static uint8_t axis_ramp_boost[AXIS_COUNT];
+static uint32_t axis_ramp_accel_override[AXIS_COUNT];
+static uint32_t axis_ramp_decel_override[AXIS_COUNT];
+static uint8_t axis_ramp_override_valid[AXIS_COUNT];
 
 /* Private function prototypes -----------------------------------------------*/
 static void Motor_TIM_Callback_Common(Axis_ID_t axis);
@@ -73,6 +117,7 @@ static uint32_t Axis_GetPulsesPerRevolutionLocal(Axis_ID_t axis);
 static uint16_t Axis_GetMaxRpmLocal(Axis_ID_t axis);
 static uint32_t Axis_GetMaxFrequencyHzLocal(Axis_ID_t axis);
 static uint32_t Axis_GetRampStartFrequencyHzLocal(Axis_ID_t axis);
+static uint32_t Axis_GetDecelEndFrequencyHzLocal(Axis_ID_t axis);
 static uint32_t Axis_RPM_To_FrequencyLocal(Axis_ID_t axis, uint16_t rpm);
 
 /**
@@ -89,23 +134,16 @@ static inline void Ramp_SetPeriod(Axis_ID_t axis, uint32_t period) {
 }
 
 /**
- * @brief  将逻辑运动方向映射为DIR引脚电平
- * @note   当前机械安装下，X轴方向极性与逻辑坐标相反，Y轴按最新现场接线保持同向；
- *         统一在底层做一次映射，避免初始化和运行时各改各的。
- *         这里返回的是“主方向口径”：
- *         - X/Z 直接用于对应驱动器
- *         - Y 先作为 Y1 的方向，再由调用方对 Y2 做一次取反
- * @param  axis: 轴ID
- * @param  dir: 逻辑运动方向
- * @retval 对应DIR引脚应输出的电平
+ * @brief  将逻辑运动方向映射为 DIR 引脚电平
+ * @note   逻辑坐标到物理方向由 APP 层统一处理，底层只写已确定的电机方向。
+ *         X 类轴（X1/X2）取反；Y/Z 类极性先按同构复制，留待 S6 点动验证后再调，
+ *         绝不返工去改上层坐标。
  */
 static inline GPIO_PinState Axis_GetDirPinState(Axis_ID_t axis, Motor_Direction_t dir) {
   GPIO_PinState state = (dir == MOTOR_DIR_CW) ? GPIO_PIN_SET : GPIO_PIN_RESET;
 
-  if (axis == AXIS_X) {
+  if (IsXAxis(axis)) {
     state = (state == GPIO_PIN_SET) ? GPIO_PIN_RESET : GPIO_PIN_SET;
-  } else if (axis == AXIS_Y) {
-    state = (state == GPIO_PIN_SET) ? GPIO_PIN_SET : GPIO_PIN_RESET;
   }
 
   return state;
@@ -119,7 +157,7 @@ static inline GPIO_PinState Axis_GetDirPinState(Axis_ID_t axis, Motor_Direction_
  *         坐标口径依然保持物理毫米，避免状态机和规划层出现双重补偿。
  */
 static inline float Axis_CompensateDistanceMm(Axis_ID_t axis, float distance_mm, Motor_Direction_t dir) {
-  if (axis != AXIS_Z || distance_mm <= 0.0f) {
+  if (!IsZAxis(axis) || distance_mm <= 0.0f) {
     return distance_mm;
   }
 
@@ -130,13 +168,16 @@ static inline float Axis_CompensateDistanceMm(Axis_ID_t axis, float distance_mm,
   return distance_mm * Z_MOVE_COMP_UP_SCALE + Z_MOVE_COMP_UP_OFFSET_MM;
 }
 
-/* 本地 helper：当前真正参与三轴换算的每圈脉冲真值都从这里取，
+/* 本地 helper：当前真正参与六轴换算的每圈脉冲真值都从这里取，
  * 避免后续逻辑再误用旧全局 PULSES_PER_REVOLUTION。 */
 static uint32_t Axis_GetPulsesPerRevolutionLocal(Axis_ID_t axis) {
   switch (axis) {
-    case AXIS_X: return PULSES_PER_REV_X;
-    case AXIS_Y: return PULSES_PER_REV_Y;
-    case AXIS_Z: return PULSES_PER_REV_Z;
+    case AXIS_X1:
+    case AXIS_X2: return PULSES_PER_REV_X;
+    case AXIS_Y1:
+    case AXIS_Y2: return PULSES_PER_REV_Y;
+    case AXIS_Z1:
+    case AXIS_Z2: return PULSES_PER_REV_Z;
     default:     return PULSES_PER_REV_X;
   }
 }
@@ -147,20 +188,26 @@ static uint32_t Axis_GetPulsesPerRevolutionLocal(Axis_ID_t axis) {
  * 注意这里只是第一道限幅，后面还会受“最大脉冲频率”约束。 */
 static uint16_t Axis_GetMaxRpmLocal(Axis_ID_t axis) {
   switch (axis) {
-    case AXIS_X: return MOTOR_MAX_RPM_X;
-    case AXIS_Y: return MOTOR_MAX_RPM_Y;
-    case AXIS_Z: return MOTOR_MAX_RPM_Z;
+    case AXIS_X1:
+    case AXIS_X2: return MOTOR_MAX_RPM_X;
+    case AXIS_Y1:
+    case AXIS_Y2: return MOTOR_MAX_RPM_Y;
+    case AXIS_Z1:
+    case AXIS_Z2: return MOTOR_MAX_RPM_Z;
     default:     return MOTOR_MAX_RPM_X;
   }
 }
 
 /* 轴级最大脉冲频率：
- * 当前三轴仍统一按 200kHz 限制，但这里已经为后续分轴保护留好了口子。 */
+ * 六轴按轴类限幅；两臂同型号，共用同一组参数。 */
 static uint32_t Axis_GetMaxFrequencyHzLocal(Axis_ID_t axis) {
   switch (axis) {
-    case AXIS_X: return MOTOR_MAX_FREQ_X_HZ;
-    case AXIS_Y: return MOTOR_MAX_FREQ_Y_HZ;
-    case AXIS_Z: return MOTOR_MAX_FREQ_Z_HZ;
+    case AXIS_X1:
+    case AXIS_X2: return MOTOR_MAX_FREQ_X_HZ;
+    case AXIS_Y1:
+    case AXIS_Y2: return MOTOR_MAX_FREQ_Y_HZ;
+    case AXIS_Z1:
+    case AXIS_Z2: return MOTOR_MAX_FREQ_Z_HZ;
     default:     return MOTOR_MAX_FREQ_X_HZ;
   }
 }
@@ -170,15 +217,32 @@ static uint32_t Axis_GetMaxFrequencyHzLocal(Axis_ID_t axis) {
  * 所以需要单独收口，别再走旧统一宏。 */
 static uint32_t Axis_GetRampStartFrequencyHzLocal(Axis_ID_t axis) {
   switch (axis) {
-    case AXIS_X: return RAMP_START_FREQ_X_HZ;
-    case AXIS_Y: return RAMP_START_FREQ_Y_HZ;
-    case AXIS_Z: return RAMP_START_FREQ_Z_HZ;
+    case AXIS_X1:
+    case AXIS_X2: return RAMP_START_FREQ_X_HZ;
+    case AXIS_Y1:
+    case AXIS_Y2: return RAMP_START_FREQ_Y_HZ;
+    case AXIS_Z1:
+    case AXIS_Z2: return RAMP_START_FREQ_Z_HZ;
     default:     return RAMP_START_FREQ_X_HZ;
   }
 }
 
+/* 减速终点频率（独立收尾刹停速度下限）。
+ * 2026-10-23 拆出：起步频率不再兼任减速终点，砍掉减速低速长尾。 */
+static uint32_t Axis_GetDecelEndFrequencyHzLocal(Axis_ID_t axis) {
+  switch (axis) {
+    case AXIS_X1:
+    case AXIS_X2: return RAMP_DECEL_END_FREQ_X_HZ;
+    case AXIS_Y1:
+    case AXIS_Y2: return RAMP_DECEL_END_FREQ_Y_HZ;
+    case AXIS_Z1:
+    case AXIS_Z2: return RAMP_DECEL_END_FREQ_Z_HZ;
+    default:     return RAMP_DECEL_END_FREQ_X_HZ;
+  }
+}
+
 /* 真正的 RPM -> STEP 频率换算入口。
- * 以后凡是三轴真实运动或估时需要频率，都应走这里：
+ * 以后凡是六轴真实运动或估时需要频率，都应走这里：
  * 1. 先用该轴自己的每圈脉冲数换算
  * 2. 再按该轴自己的最大脉冲频率裁顶
  * 这样 Y 改电子齿轮后，真实运动与估时仍保持同源，
@@ -230,7 +294,7 @@ uint32_t Revolutions_To_Pulses(float revolutions) {
 /* 兼容保留：默认按 X 轴口径解释。
  * 新逻辑若涉及真实三轴频率换算，必须优先使用 Axis_RPM_To_FrequencyLocal(axis, rpm)。 */
 uint32_t RPM_To_Frequency(uint16_t rpm) {
-  return Axis_RPM_To_FrequencyLocal(AXIS_X, rpm);
+  return Axis_RPM_To_FrequencyLocal(AXIS_X1, rpm);
 }
 
 /**
@@ -262,9 +326,12 @@ uint32_t Distance_mm_To_Pulses(float distance_mm, Axis_ID_t axis, Motor_Directio
   float compensated_distance_mm = Axis_CompensateDistanceMm(axis, distance_mm, dir);
   uint32_t ppm;
   switch (axis) {
-    case AXIS_X: ppm = PULSES_PER_MM_X; break;
-    case AXIS_Y: ppm = PULSES_PER_MM_Y; break;
-    case AXIS_Z:
+    case AXIS_X1:
+    case AXIS_X2: ppm = PULSES_PER_MM_X; break;
+    case AXIS_Y1:
+    case AXIS_Y2: ppm = PULSES_PER_MM_Y; break;
+    case AXIS_Z1:
+    case AXIS_Z2:
       /* 当前坐标约定：CW=下降，CCW=上升 */
       ppm = (dir == MOTOR_DIR_CW) ? PULSES_PER_MM_Z_DOWN : PULSES_PER_MM_Z_UP;
       break;
@@ -290,8 +357,10 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
   uint32_t accel;
   uint32_t decel;
   uint32_t start_freq_hz_u32;
+  uint32_t decel_end_freq_hz_u32;
   float total_time_s;
   float start_freq_hz;
+  float decel_end_freq_hz;
 
   if (axis >= AXIS_COUNT || distance_mm <= 0.0f) {
     return 0U;
@@ -299,6 +368,10 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
 
   start_freq_hz_u32 = Axis_GetRampStartFrequencyHzLocal(axis);
   start_freq_hz = (float)start_freq_hz_u32;
+  /* 减速终点频率（独立收尾，2026-10-23）：估时减速段须与实跑同口径，
+   * 否则减速终点抬高后，估时仍按起步频率算会偏保守。 */
+  decel_end_freq_hz_u32 = Axis_GetDecelEndFrequencyHzLocal(axis);
+  decel_end_freq_hz = (float)decel_end_freq_hz_u32;
 
   /* 估时链必须和真实运动链使用同一套轴参数真值。
    * 拦截算法最终依赖这里，所以一旦 Y 的 PPR/上限/起步频率/加减速变化，
@@ -308,7 +381,7 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
     return 0U;
   }
 
-  if (axis == AXIS_Z) {
+  if (IsZAxis(axis)) {
     uint16_t z_rpm = axis_rpm[axis];
     if (z_rpm == 0U) {
       z_rpm = (dir == MOTOR_DIR_CW) ? MOTOR_RPM_Z_DOWN : MOTOR_RPM_Z_UP;
@@ -322,10 +395,10 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
     return 0U;
   }
 
-  if (axis == AXIS_Z) {
+  if (IsZAxis(axis)) {
     accel = (dir == MOTOR_DIR_CW) ? RAMP_ACCEL_Z_DOWN : RAMP_ACCEL_Z_UP;
     decel = (dir == MOTOR_DIR_CW) ? RAMP_DECEL_Z_DOWN : RAMP_DECEL_Z_UP;
-  } else if (axis == AXIS_Y) {
+  } else if (IsYAxis(axis)) {
     accel = RAMP_ACCEL_Y;
     decel = RAMP_DECEL_Y;
   } else {
@@ -333,10 +406,17 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
     decel = RAMP_DECEL_X;
   }
 
-  /* 按距选速：boost 标志下加减速同步×2，与实跑 Axis_MovePulses 同口径 */
+  /* 按距选速：boost 标志下加减速同步×1.5，与实跑 Axis_MovePulses 同口径 */
   if (axis_ramp_boost[axis]) {
-    accel *= 2U;
-    decel *= 2U;
+    accel = accel * 3U / 2U;
+    decel = decel * 3U / 2U;
+  }
+
+  /* 减速终点频率钳位（与实跑 Axis_MovePulses 的 decel_end_period 上限保护同口径）：
+   * 目标频率低于减速终点频率时，终点退化为目标频率，减速段脉冲/时间为 0。 */
+  if (decel_end_freq_hz_u32 > freq_hz) {
+    decel_end_freq_hz_u32 = freq_hz;
+    decel_end_freq_hz = (float)freq_hz;
   }
 
   if (accel == 0U || decel == 0U || freq_hz <= start_freq_hz_u32 || pulses <= 2U) {
@@ -347,11 +427,15 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
   {
     uint32_t accel_pulses;
     uint32_t decel_pulses;
-    uint64_t f_sq_diff = (uint64_t)freq_hz * (uint64_t)freq_hz -
-                         (uint64_t)start_freq_hz_u32 * (uint64_t)start_freq_hz_u32;
+    /* 加速段平方差：freq² - start_freq²；减速段平方差：freq² - decel_end_freq²。
+     * 2026-10-23 拆出：减速终点改用独立收尾频率，与实跑 Axis_MovePulses 的 decel_end_period 同口径。 */
+    uint64_t accel_f_sq_diff = (uint64_t)freq_hz * (uint64_t)freq_hz -
+                               (uint64_t)start_freq_hz_u32 * (uint64_t)start_freq_hz_u32;
+    uint64_t decel_f_sq_diff = (uint64_t)freq_hz * (uint64_t)freq_hz -
+                               (uint64_t)decel_end_freq_hz_u32 * (uint64_t)decel_end_freq_hz_u32;
 
-    accel_pulses = (uint32_t)(f_sq_diff / (2ULL * accel));
-    decel_pulses = (uint32_t)(f_sq_diff / (2ULL * decel));
+    accel_pulses = (uint32_t)(accel_f_sq_diff / (2ULL * accel));
+    decel_pulses = (uint32_t)(decel_f_sq_diff / (2ULL * decel));
 
     if (accel_pulses == 0U && decel_pulses == 0U) {
       total_time_s = (float)pulses / (float)freq_hz;
@@ -374,14 +458,14 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
       peak_freq_hz = sqrtf(start_freq_hz * start_freq_hz +
                            2.0f * (float)accel * (float)accel_pulses);
       accel_time_s = (peak_freq_hz - start_freq_hz) / (float)accel;
-      decel_time_s = (peak_freq_hz - start_freq_hz) / (float)decel;
+      decel_time_s = (peak_freq_hz - decel_end_freq_hz) / (float)decel;
       total_time_s = accel_time_s + decel_time_s;
     } else {
       uint32_t cruise_pulses = pulses - accel_pulses - decel_pulses;
       float target_freq_hz = (float)freq_hz;
       float accel_time_s = (target_freq_hz - start_freq_hz) / (float)accel;
       float cruise_time_s = (float)cruise_pulses / target_freq_hz;
-      float decel_time_s = (target_freq_hz - start_freq_hz) / (float)decel;
+      float decel_time_s = (target_freq_hz - decel_end_freq_hz) / (float)decel;
 
       total_time_s = accel_time_s + cruise_time_s + decel_time_s;
     }
@@ -419,10 +503,9 @@ static void Motor_EnablePinsInit(void) {
 
 /**
  * @brief  初始化指定轴
- * @param  axis: 轴ID (AXIS_X 或 AXIS_Y 或 AXIS_Z)
+ * @param  axis: 轴ID（六轴之一）
  * @retval 无
- * @note   句柄层仍按“三个逻辑轴”管理；Y 虽然下面挂了两个驱动器，
- *         但上层永远只看到一个 AXIS_Y，双驱同步由本文件内部收口。
+ * @note   四代机六轴各自独立定时器、独立账本，不再有双驱并联。
  */
 void Axis_Init(Axis_ID_t axis) {
   if (axis >= AXIS_COUNT) {
@@ -430,6 +513,19 @@ void Axis_Init(Axis_ID_t axis) {
   }
 
   Motor_EnablePinsInit();
+
+  /* 上电强制把脉冲定时器计数时钟纠回 20MHz（PSC=MOTOR_TIM_PSC）。
+   * 放在 USER CODE 链里做，即使 CubeMX 重新生成 tim.c 把 PSC 复位成 0，
+   * 这里也会覆盖回来；否则 ARR 按 20MHz 计算、实际按 200MHz 计数，
+   * 真实脉冲频率会是命令值的 10 倍——会撞机的失效模式，必须兜住。
+   * 此处定时器尚未启动，改 PSC 后补一个更新事件让影子寄存器立即装载。 */
+  {
+    TIM_HandleTypeDef* pulse_htim = axis_config[axis].htim;
+    if (pulse_htim != NULL && pulse_htim->Instance->PSC != MOTOR_TIM_PSC) {
+      __HAL_TIM_SET_PRESCALER(pulse_htim, MOTOR_TIM_PSC);
+      (void)HAL_TIM_GenerateEvent(pulse_htim, TIM_EVENTSOURCE_UPDATE);
+    }
+  }
 
   /* 初始化轴句柄 */
   axes[axis].target_pulses = 0;
@@ -448,6 +544,7 @@ void Axis_Init(Axis_ID_t axis) {
   axes[axis].decel_start_pulse = 0;
   axes[axis].cruise_period     = 0;
   axes[axis].start_period      = 0;
+  axes[axis].decel_end_period  = 0;
 
   /* 初始化回调函数指针 */
   axis_callbacks[axis] = NULL;
@@ -458,21 +555,14 @@ void Axis_Init(Axis_ID_t axis) {
 
   GPIO_PinState dir_state = Axis_GetDirPinState(axis, MOTOR_DIR_CW);
 
-  if (axis == AXIS_Y) {
-    /* Y轴方向：两驱动器DIR硬件并联至P005（Y2反向由DIR线物理对调实现） */
-    XL9555_Output_WritePin(0, 5, dir_state);        /* Y: P005 */
-  } else if (axis == AXIS_X) {
-    XL9555_Output_WritePin(1, 7, dir_state);        /* X: P017 */
-  } else if (axis == AXIS_Z) {
-    XL9555_Output_WritePin(1, 5, dir_state);        /* Z: P15 */
-  }
+  (void)Axis_WriteDirPin(axis, dir_state);
 }
 
 /**
  * @brief  使能指定轴
  * @param  axis: 轴ID
  * @retval 无
- * @note   Y 轴必须双驱同时使能，否则龙门会一边抱死一边跑，机械上扛不住。
+ * @note   四代机六轴硬件无 EN 线，这里只维护软件使能标志。
  */
 void Axis_Enable(Axis_ID_t axis) {
   if (axis >= AXIS_COUNT) {
@@ -481,12 +571,7 @@ void Axis_Enable(Axis_ID_t axis) {
 
   axes[axis].enabled = 1;
 
-  /* X/Y 使能引脚真实驱动（拉高=使能）；Z 轴无 EN 线（硬件常使能），仅软件标志 */
-  if (axis == AXIS_X) {
-    HAL_GPIO_WritePin(X_EN_GPIO_Port, X_EN_Pin, MOTOR_EN_ENABLE_LEVEL);
-  } else if (axis == AXIS_Y) {
-    HAL_GPIO_WritePin(Y_EN_GPIO_Port, Y_EN_Pin, MOTOR_EN_ENABLE_LEVEL);  /* Y1/Y2 并联 */
-  }
+  /* 无 EN 线：仅置软件 enabled 标志 */
 }
 
 /**
@@ -502,12 +587,7 @@ void Axis_Disable(Axis_ID_t axis) {
 
   axes[axis].enabled = 0;
 
-  /* X/Y 使能引脚真实驱动（拉低=失能）；Z 轴无 EN 线（硬件常使能），仅软件标志 */
-  if (axis == AXIS_X) {
-    HAL_GPIO_WritePin(X_EN_GPIO_Port, X_EN_Pin, MOTOR_EN_DISABLE_LEVEL);
-  } else if (axis == AXIS_Y) {
-    HAL_GPIO_WritePin(Y_EN_GPIO_Port, Y_EN_Pin, MOTOR_EN_DISABLE_LEVEL);  /* Y1/Y2 并联 */
-  }
+  /* 无 EN 线：仅清软件 enabled 标志 */
 }
 
 /**
@@ -526,31 +606,28 @@ uint8_t Axis_IsEnabled(Axis_ID_t axis) {
  * @brief  设置指定轴方向
  * @param  axis: 轴ID
  * @param  dir: 方向 (MOTOR_DIR_CW 或 MOTOR_DIR_CCW)
- * @retval 无
+ * @retval MOTOR_OK 方向写成功；MOTOR_DIR_WRITE_FAIL 方向写入失败（禁止发脉冲）
  * @note   运行中拒绝切向，避免计时器已经在出脉冲时只改了半套 GPIO，
- *         特别是 Y 轴双驱场景，半拍改向就是纯给机构找麻烦。
+ *         每条轴只写自己的 DIR 位，避免半拍改向。
  */
-void Axis_SetDirection(Axis_ID_t axis, Motor_Direction_t dir) {
+Motor_Status_t Axis_SetDirection(Axis_ID_t axis, Motor_Direction_t dir) {
   if (axis >= AXIS_COUNT) {
-    return;
+    return MOTOR_INVALID_PARAM;
   }
 
   /* 运行时拒绝方向切换 */
   if (axes[axis].state == MOTOR_STATE_RUNNING) {
-    return;
+    return MOTOR_BUSY;
   }
 
   axes[axis].direction = dir;
   GPIO_PinState dir_state = Axis_GetDirPinState(axis, dir);
 
-  if (axis == AXIS_Y) {
-    /* Y轴方向：两驱动器DIR硬件并联至P005（Y2反向由DIR线物理对调实现） */
-    XL9555_Output_WritePin(0, 5, dir_state);        /* Y: P005 */
-  } else if (axis == AXIS_X) {
-    XL9555_Output_WritePin(1, 7, dir_state);        /* X: P017 */
-  } else if (axis == AXIS_Z) {
-    XL9555_Output_WritePin(1, 5, dir_state);        /* Z: P15 */
+  if (Axis_WriteDirPin(axis, dir_state) != HAL_OK) {
+    return MOTOR_DIR_WRITE_FAIL;
   }
+
+  return MOTOR_OK;
 }
 
 /**
@@ -618,6 +695,45 @@ void Axis_SetRampBoost(Axis_ID_t axis, uint8_t on) {
   axis_ramp_boost[axis] = (on != 0U) ? 1U : 0U;
 }
 
+void Axis_SetRampProfileOverride(Axis_ID_t axis, uint32_t accel, uint32_t decel) {
+  if (axis >= AXIS_COUNT || accel == 0U || decel == 0U) {
+    return;
+  }
+  axis_ramp_accel_override[axis] = accel;
+  axis_ramp_decel_override[axis] = decel;
+  axis_ramp_override_valid[axis] = 1U;
+}
+
+void Axis_ClearRampProfileOverride(Axis_ID_t axis) {
+  if (axis >= AXIS_COUNT) {
+    return;
+  }
+  axis_ramp_accel_override[axis] = 0U;
+  axis_ramp_decel_override[axis] = 0U;
+  axis_ramp_override_valid[axis] = 0U;
+}
+
+/**
+ * @brief  读取指定轴的加减速/定时器诊断快照（只读）
+ * @note   给串口 shell 的 RAMP 命令用：把 PSC/ARR/起步频率/斜坡端点回读出来，
+ *         用于在硬件上确认"改 PSC 与起步频率"这类时序参数真的生效了。
+ */
+uint8_t Motor_GetRampDiag(Axis_ID_t axis, Motor_RampDiag_t* out) {
+  if (axis >= AXIS_COUNT || out == NULL) {
+    return 0U;
+  }
+
+  out->psc           = axis_config[axis].htim->Instance->PSC;
+  out->arr           = __HAL_TIM_GET_AUTORELOAD(axis_config[axis].htim);
+  out->tim_clk       = axis_config[axis].tim_clk;
+  out->start_freq_hz = Axis_GetRampStartFrequencyHzLocal(axis);
+  out->start_period  = axes[axis].start_period;
+  out->cruise_period = axes[axis].cruise_period;
+  out->rpm           = axis_rpm[axis];
+
+  return 1U;
+}
+
 /* -------------------------------------------------------------------------- */
 /*                              Axis层运动控制函数                             */
 /* -------------------------------------------------------------------------- */
@@ -628,13 +744,46 @@ void Axis_SetRampBoost(Axis_ID_t axis, uint8_t on) {
  * @param  pulses: 脉冲数
  * @param  dir: 运动方向
  * @retval Motor_Status_t 操作状态
- * @note   Y 轴虽然是双驱 + 双通道输出，但 target/current/ramp 只维护一份逻辑状态，
- *         这样状态机冻结、恢复、估时都只用盯 AXIS_Y 这一套账本。
+ * @note   六轴各自独立账本（target/current/ramp），一条轴一份状态。
  */
-Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_t dir) {
+/* A shared fault may be latched while ramp calculations run after the I2C write.
+ * Keep this final RAM check + PWM enable indivisible with the fault stop path. */
+static Motor_Status_t Axis_StartPWMChecked(Axis_ID_t axis, uint32_t stop_epoch,
+                                          uint8_t homing) {
+  uint32_t primask = __get_PRIMASK();
+  Motor_Status_t status;
+  __disable_irq();
+  if (axis_stop_epoch[axis] != stop_epoch || StackDiag_MotionBlocked() ||
+      (homing && !SortingStateMachine_CanStartHomingAxis((MotorAxis_t)axis))) {
+    status = MOTOR_NOT_ENABLED;
+  } else if (!XL9555_Output_IsHealthy()) {
+    status = MOTOR_DIR_WRITE_FAIL;
+  } else if (axes[axis].state != MOTOR_STATE_RUNNING) {
+    status = MOTOR_NOT_ENABLED;
+  } else {
+    __HAL_TIM_ENABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
+    status = (HAL_TIM_PWM_Start(axis_config[axis].htim, axis_config[axis].tim_channel) == HAL_OK)
+             ? MOTOR_OK : MOTOR_NOT_ENABLED;
+  }
+  if (status != MOTOR_OK) {
+    HAL_TIM_PWM_Stop(axis_config[axis].htim, axis_config[axis].tim_channel);
+    __HAL_TIM_DISABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
+    axes[axis].state = MOTOR_STATE_IDLE;
+  }
+  __set_PRIMASK(primask);
+  return status;
+}
+
+static Motor_Status_t Axis_MovePulsesAtRpm(Axis_ID_t axis, uint32_t pulses,
+                                         Motor_Direction_t dir, uint16_t rpm,
+                                         uint8_t homing) {
+  uint32_t stop_epoch;
+
   if (axis >= AXIS_COUNT) {
     return MOTOR_INVALID_PARAM;
   }
+
+  stop_epoch = axis_stop_epoch[axis];
 
   /* 检查轴是否正在运行 */
   if (axes[axis].state == MOTOR_STATE_RUNNING) {
@@ -651,8 +800,14 @@ Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_
     return MOTOR_INVALID_PARAM;
   }
 
-  /* 设置方向 */
-  Axis_SetDirection(axis, dir);
+  /* 设置方向（写失败则禁止发脉冲，方向未确认绝不让电机动起来） */
+  if (Axis_SetDirection(axis, dir) != MOTOR_OK) {
+    return MOTOR_DIR_WRITE_FAIL;
+  }
+
+  if (axis_stop_epoch[axis] != stop_epoch) {
+    return MOTOR_NOT_ENABLED;
+  }
 
   /* 方向建立延时 */
   __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
@@ -669,15 +824,15 @@ Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_
  * 这是本次 Y 提速方案里最关键的真值链收口点。 */
   uint32_t freq_hz;
   uint32_t start_freq_hz = Axis_GetRampStartFrequencyHzLocal(axis);
-  if (axis == AXIS_Z) {
+  if (IsZAxis(axis)) {
     /* 当前坐标约定：CW=下降，CCW=上升；默认速度由应用层按场景写入 */
-    uint16_t z_rpm = axis_rpm[axis];
+    uint16_t z_rpm = rpm;
     if (z_rpm == 0U) {
       z_rpm = (dir == MOTOR_DIR_CW) ? MOTOR_RPM_Z_DOWN : MOTOR_RPM_Z_UP;
     }
     freq_hz = Axis_RPM_To_FrequencyLocal(axis, z_rpm);
   } else {
-    freq_hz = Axis_RPM_To_FrequencyLocal(axis, axis_rpm[axis]);
+    freq_hz = Axis_RPM_To_FrequencyLocal(axis, rpm);
   }
   uint32_t tim_clk = axis_config[axis].tim_clk;
 
@@ -689,23 +844,40 @@ Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_
   if (start_period  > 0xFFFF) start_period  = 0xFFFF;
   if (cruise_period > 0xFFFF) cruise_period = 0xFFFF;
 
+  /* 减速终点周期（独立收尾频率）：减速段 period 增到此值即刹停。
+   * 2026-10-23 拆出：比 start_period 小（频率更高）→ 减速更早刹停、砍掉低速长尾。 */
+  uint32_t decel_end_freq_hz = Axis_GetDecelEndFrequencyHzLocal(axis);
+  uint32_t decel_end_period  = Frequency_To_Period(decel_end_freq_hz, tim_clk);
+  if (decel_end_period > 0xFFFF) decel_end_period = 0xFFFF;
+  /* 下限保护：终点频率不应低于起步频率（否则减速会越过起点继续放慢，语义反了） */
+  if (decel_end_period > start_period) decel_end_period = start_period;
+  /* 上限保护：终点频率不应高于目标频率（否则目标速度很低时，减速段 period 会反向
+   * 越过 cruise_period 继续"提速"，导致短行程/低速场景下减速逻辑异常） */
+  if (decel_end_period < cruise_period) decel_end_period = cruise_period;
+
   /* 确定本轴加/减速度 */
   uint32_t accel;
   uint32_t decel;
-  if (axis == AXIS_Z) {
+  if (IsZAxis(axis)) {
     accel = (dir == MOTOR_DIR_CW) ? RAMP_ACCEL_Z_DOWN : RAMP_ACCEL_Z_UP;
     decel = (dir == MOTOR_DIR_CW) ? RAMP_DECEL_Z_DOWN : RAMP_DECEL_Z_UP;
   }
-  else if (axis == AXIS_Y) accel = RAMP_ACCEL_Y;
+  else if (IsYAxis(axis)) accel = RAMP_ACCEL_Y;
   else                     accel = RAMP_ACCEL_X;
 
-  if (axis == AXIS_Y) decel = RAMP_DECEL_Y;
-  else if (axis == AXIS_X) decel = RAMP_DECEL_X;
+  if (IsYAxis(axis)) decel = RAMP_DECEL_Y;
+  else if (IsXAxis(axis)) decel = RAMP_DECEL_X;
 
-  /* 按距选速：boost 标志下加减速同步×2，与估时 Axis_EstimateMoveTimeMs 同口径 */
+  if (axis_ramp_override_valid[axis]) {
+    accel = axis_ramp_accel_override[axis];
+    decel = axis_ramp_decel_override[axis];
+    Axis_ClearRampProfileOverride(axis);
+  }
+
+  /* 按距选速：boost 标志下加减速同步×1.5，与估时 Axis_EstimateMoveTimeMs 同口径 */
   if (axis_ramp_boost[axis]) {
-    accel *= 2U;
-    decel *= 2U;
+    accel = accel * 3U / 2U;
+    decel = decel * 3U / 2U;
   }
 
   uint32_t accel_pulses = 0;
@@ -767,10 +939,11 @@ Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_
   axes[axis].decel_start_pulse = decel_start;
   axes[axis].cruise_period     = cruise_period;
   axes[axis].start_period      = start_period;
+  axes[axis].decel_end_period  = decel_end_period;
   axes[axis].current_period    = init_period;
   /* ===== 加减速预计算结束 ===== */
 
-  /* 单路PWM输出（Y轴双驱动器脉冲已硬件并联至PC6，与X/Z同一路径） */
+  /* 单路 PWM 输出：每条轴独立定时器、独立通道 */
   uint16_t p  = (uint16_t)init_period;
   uint16_t pw = p / 2;
 
@@ -780,10 +953,21 @@ Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_
   /* 关键：CNT预置为ARR，确保第一拍与第一次update事件对齐 */
   __HAL_TIM_SET_COUNTER(axis_config[axis].htim, p);
   __HAL_TIM_CLEAR_FLAG(axis_config[axis].htim, TIM_FLAG_UPDATE);
-  __HAL_TIM_ENABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
-  HAL_TIM_PWM_Start(axis_config[axis].htim, axis_config[axis].tim_channel);
+  return Axis_StartPWMChecked(axis, stop_epoch, homing);
+}
 
-  return MOTOR_OK;
+Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_t dir) {
+  if (axis >= AXIS_COUNT) return MOTOR_INVALID_PARAM;
+  return Axis_MovePulsesAtRpm(axis, pulses, dir, axis_rpm[axis], 0U);
+}
+
+Motor_Status_t Axis_MovePulsesWithSpeed(Axis_ID_t axis, uint32_t pulses,
+                                     Motor_Direction_t dir, uint16_t rpm) {
+  if (axis >= AXIS_COUNT || rpm == 0U || rpm > Axis_GetMaxRpmLocal(axis)) {
+    return MOTOR_INVALID_PARAM;
+  }
+  if (rpm < MOTOR_MIN_RPM) rpm = MOTOR_MIN_RPM;
+  return Axis_MovePulsesAtRpm(axis, pulses, dir, rpm, 1U);
 }
 
 /**
@@ -800,6 +984,7 @@ Motor_Status_t Axis_MovePulsesConstSpeed(Axis_ID_t axis,
                                          uint32_t pulses,
                                          Motor_Direction_t dir,
                                          uint16_t rpm) {
+  uint32_t stop_epoch;
   uint16_t max_rpm;
   uint32_t max_freq_hz;
   uint32_t freq_hz;
@@ -809,6 +994,8 @@ Motor_Status_t Axis_MovePulsesConstSpeed(Axis_ID_t axis,
   if (axis >= AXIS_COUNT) {
     return MOTOR_INVALID_PARAM;
   }
+
+  stop_epoch = axis_stop_epoch[axis];
 
   if (axes[axis].state == MOTOR_STATE_RUNNING) {
     return MOTOR_BUSY;
@@ -839,7 +1026,11 @@ Motor_Status_t Axis_MovePulsesConstSpeed(Axis_ID_t axis,
     return MOTOR_INVALID_PARAM;
   }
 
-  Axis_SetDirection(axis, dir);
+  if (Axis_SetDirection(axis, dir) != MOTOR_OK) {
+    return MOTOR_DIR_WRITE_FAIL;
+  }
+
+  if (axis_stop_epoch[axis] != stop_epoch) return MOTOR_NOT_ENABLED;
 
   __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
   __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
@@ -864,10 +1055,7 @@ Motor_Status_t Axis_MovePulsesConstSpeed(Axis_ID_t axis,
   __HAL_TIM_SET_COMPARE(axis_config[axis].htim, axis_config[axis].tim_channel, pw);
   __HAL_TIM_SET_COUNTER(axis_config[axis].htim, p);
   __HAL_TIM_CLEAR_FLAG(axis_config[axis].htim, TIM_FLAG_UPDATE);
-  __HAL_TIM_ENABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
-  HAL_TIM_PWM_Start(axis_config[axis].htim, axis_config[axis].tim_channel);
-
-  return MOTOR_OK;
+  return Axis_StartPWMChecked(axis, stop_epoch, 0U);
 }
 
 /**
@@ -906,6 +1094,7 @@ void Axis_Stop(Axis_ID_t axis) {
     return;
   }
 
+  axis_stop_epoch[axis]++;
   HAL_TIM_PWM_Stop(axis_config[axis].htim, axis_config[axis].tim_channel);
   __HAL_TIM_DISABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
   __HAL_TIM_SET_COUNTER(axis_config[axis].htim, 0);
@@ -928,6 +1117,7 @@ void Axis_EmergencyStop(Axis_ID_t axis) {
     return;
   }
 
+  axis_stop_epoch[axis]++;
   HAL_TIM_PWM_Stop(axis_config[axis].htim, axis_config[axis].tim_channel);
   __HAL_TIM_DISABLE_IT(axis_config[axis].htim, TIM_IT_UPDATE);
   __HAL_TIM_SET_COUNTER(axis_config[axis].htim, 0);
@@ -987,7 +1177,7 @@ uint8_t Axis_FreezeProgress(Axis_ID_t axis, uint32_t* current_pulses, uint32_t* 
  * @brief  通用定时器回调处理函数
  * @param  axis: 轴ID
  * @retval 无
- * @note   这里是三轴统一的“出一拍脉冲后怎么收账”入口：
+ * @note   这里是六轴统一的“出一拍脉冲后怎么收账”入口：
  *         计数、阶段切换、ARR 更新、自然完成回调，全在这一层收口。
  *         主动 Stop/EmergencyStop 不会走完成回调，避免把“中止”误判成“自然跑完”。
  */
@@ -1051,7 +1241,7 @@ static void Motor_TIM_Callback_Common(Axis_ID_t axis) {
       Ramp_SetPeriod(axis, period);
     }
   } else if (axes[axis].ramp_phase == RAMP_DECEL) {
-    /* 减速：period 增大，使用剩余脉冲数作为步号，上限为 start_period */
+    /* 减速：period 增大，使用剩余脉冲数作为步号，上限为 decel_end_period（独立收尾频率） */
     uint32_t steps_remaining = (axes[axis].current_pulses < axes[axis].target_pulses)
                                ? (axes[axis].target_pulses - axes[axis].current_pulses) : 1U;
     uint32_t denom = 4U * steps_remaining + 1U;
@@ -1059,7 +1249,7 @@ static void Motor_TIM_Callback_Common(Axis_ID_t axis) {
     if (total > 0) {
       int32_t  delta       = total / (int32_t)denom;
       axes[axis].ramp_rest  = total % (int32_t)denom;
-      uint32_t max_period   = axes[axis].start_period;
+      uint32_t max_period   = axes[axis].decel_end_period;
       if (max_period > RAMP_MAX_PERIOD) max_period = RAMP_MAX_PERIOD;
       if (period + (uint32_t)delta < max_period) {
         period += (uint32_t)delta;
@@ -1074,34 +1264,20 @@ static void Motor_TIM_Callback_Common(Axis_ID_t axis) {
 }
 
 /**
- * @brief  TIM4脉冲计数和停止控制回调（X轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- * @retval 无
+ * @brief  六轴脉冲计数回调（由 HAL_TIM_PeriodElapsedCallback 按 Instance 分发）
+ * @note   一条定时器只服务一条轴；TIM8/TIM13 共 IRQn 但 ARR 各自独立；
+ *         TIM4 已改作传送带脉冲，不再有轴回调。
  */
-void Motor_TIM4_Callback(void) {
-  Motor_TIM_Callback_Common(AXIS_X);
-}
+void Motor_TIM16_Callback(void) { Motor_TIM_Callback_Common(AXIS_X1); }
+void Motor_TIM17_Callback(void) { Motor_TIM_Callback_Common(AXIS_X2); }
+void Motor_TIM8_Callback(void)  { Motor_TIM_Callback_Common(AXIS_Y1); }
+void Motor_TIM13_Callback(void) { Motor_TIM_Callback_Common(AXIS_Y2); }
+void Motor_TIM3_Callback(void)  { Motor_TIM_Callback_Common(AXIS_Z1); }
+void Motor_TIM14_Callback(void) { Motor_TIM_Callback_Common(AXIS_Z2); }
 
-/**
- * @brief  TIM8脉冲计数和停止控制回调（Y轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- *         Y轴Y1/Y2共享TIM8，单中断主控计数，同时控制CH2(Y1)和CH1(Y2)启停
- * @retval 无
- */
-void Motor_TIM8_Callback(void) {
-  Motor_TIM_Callback_Common(AXIS_Y);
-}
-
-/**
- * @brief  TIM1脉冲计数和停止控制回调（Z轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- * @retval 无
- */
-void Motor_TIM1_Callback(void) {
-  Motor_TIM_Callback_Common(AXIS_Z);
-}
-
-/* ==================== 传送带驱动（TIM3_CH4 脉冲 + XL9555 P00 方向） ==================== */
+/* ========== 传送带驱动（四代机：TIM4_CH1/PD12 脉冲 + XL9555 P003 方向） ==========
+ * 三代机为 TIM3_CH4/PB1 + P00；四代机腾出 TIM3 给 Z1(TIM3_CH3/PB0)，
+ * 脉冲迁到 TIM4_CH1、方向按 PUL1 同序号迁到 P003。 */
 
 /**
   * @brief 实测标定锚点：PSC=22, ARR=65535 时实测带速 1.19 m/min
@@ -1111,32 +1287,78 @@ void Motor_TIM1_Callback(void) {
   */
 #define CONVEYOR_REF_DIV_TOTAL    (23.0f * 65536.0f)  /**< 标定点分频总系数 */
 #define CONVEYOR_REF_SPEED_MM_S   19.83f              /**< 标定点带速 (mm/s)，即1.19 m/min */
-#define CONVEYOR_DIR_PORT         0U                  /**< 方向引脚所在XL9555输出芯片 */
-#define CONVEYOR_DIR_PIN          0U                  /**< 传送带方向引脚 P00 */
 
 /**
-  * @brief  按上位机指令应用传送带速度/方向（无使能线，上电即由TIM3脉冲驱动）
+  * @brief  脉冲当量倍数：同一带速所需的脉冲频率 = 原标定值的该倍数
+  * @note   2026-09-30 现场要求把传送带脉冲频率提高到 **3 倍**
+  *         （同一带速下每毫米需要 3 倍的脉冲数，例如驱动细分/电机步距角变了）。
+  *         **带速口径不变**：上位机下发的 mm/s 仍是真实带速，追踪账本
+  *         （`Intercept_GetConveyorSpeed()` / `SortingStateMachine_SetConveyorSpeed()`）无需改动。
+  *         效果（TIM4 计数时钟 20MHz，与 TIM3 同为 APB1）：50mm/s 由 PSC=9/ARR=59780/33.5Hz
+  *         → **PSC=3/ARR=49816/100.4Hz**；脉冲当量 0.669 → **2.008 脉冲/mm**。
+  *         ⚠️ 再改这个倍数时，`Core/Src/main.c` 里那段"上电默认 50mm/s"的
+  *            PSC/ARR/CCR 必须同步（那才是真正生效的上电默认值；`tim.c` 里的同名值不生效）。
+  */
+#define CONVEYOR_PULSE_FREQ_SCALE 7.36f
+
+/**
+  * @brief  带速标定补偿（实测修正）
+  * @note   🔴 2026-10-12 现场实测：指令带速 1.5 m/min(25mm/s) 实际只跑到 **1.43 m/min(23.83mm/s)**，
+  *         即输出偏慢 **1.43/1.5 = 4.67%**。故统一把输出频率乘 **1.5/1.43 ≈ 1.0490** 补偿，
+  *         使"指令带速 = 真实带速"。
+  *         作用范围：**所有下发带速**（含上电默认与 0x40 指令），只缩放 TIM4 输出频率/分频；
+  *         追踪账本口径（`DEFAULT_CONVEYOR_SPEED` 等 mm/s）**不变**。
+  *         ⚠️ `Core/Src/main.c` 里的上电默认 PSC/ARR/CCR 是硬编码、不随本宏走，改本值必须同步重算。
+  *         重新标定（如换皮带/改驱动细分）后，实测无偏差时把本值改回 **1.0f**。
+  */
+#define CONVEYOR_SPEED_TRIM       (1.5f / 1.43f)
+
+/**
+  * @brief  按上位机指令应用传送带速度/方向（无使能线，上电即由TIM4脉冲驱动）
   * @param  direction_code: 0=停止, 1=正转, 2=反转
   * @param  speed_mm_s: 目标带速 (mm/s)，取绝对值使用
-  * @retval 无
+  * @note  仅由校验通过的上位机 0x40 入口调用；同方向改速只校验，不重复写 DIR。
+  * @retval HAL_OK 方向已校验（或已停止）；HAL_ERROR 校验/写入失败，禁止启动
   */
-void Conveyor_Apply(uint8_t direction_code, float speed_mm_s) {
+/* 四代机：传送带脉冲由 TIM3_CH4(PB1) 迁到 TIM4_CH1(PD12)。
+ * TIM3/TIM4 同在 APB1、计数时钟相同 ⇒ PSC/ARR/CCR 数值及
+ * CONVEYOR_PULSE_FREQ_SCALE / CONVEYOR_SPEED_TRIM / CONVEYOR_REF_* 全部沿用，不重算带速。
+ * main.c 的上电默认档同步迁移（4 处）。 */
+HAL_StatusTypeDef Conveyor_Apply(uint8_t direction_code, float speed_mm_s) {
     float div_total;
     uint32_t psc_plus1;
     uint32_t arr_plus1;
+    uint32_t primask;
+    HAL_StatusTypeDef status;
+
+    /* Never change DIR while conveyor pulses are still active. */
+    HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
+    if (StackDiag_MotionBlocked()) {
+        return HAL_ERROR;
+    }
+    if (direction_code > 2U) {
+        return HAL_ERROR;
+    }
 
     if (direction_code == 0U || speed_mm_s <= 0.0f) {
         /* 停止：切断脉冲输出 */
-        HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_4);
-        return;
+        HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
+        return HAL_OK;
     }
 
-    /* 方向：1=正转（与上电默认 RESET 电平同向），2=反转 */
-    (void)XL9555_Output_WritePin(CONVEYOR_DIR_PORT, CONVEYOR_DIR_PIN,
-                                 (direction_code == 2U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    /* 方向：1=正转（与上电默认 RESET 电平同向），2=反转。
+     * 写失败则禁止发脉冲（方向未确认绝不启动 TIM4），并切断输出。 */
+    if (XL9555_Output_SetConveyorFromHost((direction_code == 2U) ? GPIO_PIN_SET : GPIO_PIN_RESET)
+        != HAL_OK) {
+        HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
+        return HAL_ERROR;
+    }
 
-    /* 分频总系数与目标带速成反比（目标=标定速度时还原 PSC=22/ARR=65535） */
-    div_total = CONVEYOR_REF_DIV_TOTAL * (CONVEYOR_REF_SPEED_MM_S / speed_mm_s);
+    /* 分频总系数与目标带速成反比，再除以脉冲当量倍数（倍数=1 时本行行为与旧版完全一致）；
+     * 即同一 speed_mm_s 下输出频率 = 标定频率 × CONVEYOR_PULSE_FREQ_SCALE；
+     * 最后再除以实测标定补偿 CONVEYOR_SPEED_TRIM（>1 ⇒ 频率高一档 ⇒ 带速更快）。 */
+    div_total = CONVEYOR_REF_DIV_TOTAL * (CONVEYOR_REF_SPEED_MM_S / speed_mm_s)
+                / CONVEYOR_PULSE_FREQ_SCALE / CONVEYOR_SPEED_TRIM;
 
     /* 拆分到 PSC/ARR，保证 ARR+1 <= 65536 */
     psc_plus1 = (uint32_t)(div_total / 65536.0f) + 1U;
@@ -1148,10 +1370,15 @@ void Conveyor_Apply(uint8_t direction_code, float speed_mm_s) {
         arr_plus1 = 65536U;
     }
 
-    __HAL_TIM_SET_PRESCALER(&htim3, psc_plus1 - 1U);
-    __HAL_TIM_SET_AUTORELOAD(&htim3, arr_plus1 - 1U);
-    __HAL_TIM_SetCompare(&htim3, TIM_CHANNEL_4, arr_plus1 / 2U);  /* 50%占空比 */
-    (void)HAL_TIM_GenerateEvent(&htim3, TIM_EVENTSOURCE_UPDATE);  /* 产生更新事件，PSC影子寄存器立即装载 */
+    __HAL_TIM_SET_PRESCALER(&htim4, psc_plus1 - 1U);
+    __HAL_TIM_SET_AUTORELOAD(&htim4, arr_plus1 - 1U);
+    __HAL_TIM_SetCompare(&htim4, TIM_CHANNEL_1, arr_plus1 / 2U);  /* 50%占空比 */
+    (void)HAL_TIM_GenerateEvent(&htim4, TIM_EVENTSOURCE_UPDATE);  /* 产生更新事件，PSC影子寄存器立即装载 */
 
-    HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
+    primask = __get_PRIMASK();
+    __disable_irq();
+    status = (XL9555_Output_IsHealthy() && !StackDiag_MotionBlocked())
+             ? HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1) : HAL_ERROR;
+    __set_PRIMASK(primask);
+    return status;
 }

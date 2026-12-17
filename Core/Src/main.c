@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "FreeRTOS.h"
+#include "task.h"
 #include "cmsis_os2.h"
 #include "dma.h"
 #include "i2c.h"
@@ -40,7 +41,7 @@
 #include "modbus_sensor.h"
 #include "XL9555.h"
 #include "xl9555_output.h"
-#include "dynamic_zone_planner.h"
+#include "stack_diag.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -50,7 +51,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define Y_LIMIT2_DEBOUNCE_MS   5U   /* Y轴普通限位 P03 触发去抖（与 Z 参考一致） */
+#define Y_LIMIT2_DEBOUNCE_MS   5U   /* Y轴普通限位 P17 触发去抖（与 Z 参考一致；11-20 由 P03 换入） */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -65,8 +66,8 @@
 /* freertos.c 中定义的 SafetyMonitor 任务句柄 */
 extern osThreadId_t SafetyMonitorHandle;
 
-/* 全局分拣状态机实例 */
-SortingStateMachine_t g_state_machine;
+/* 全局分拣状态机实例数组：[0]=臂1，[1]=臂2 */
+SortingStateMachine_t g_state_machine[ARM_COUNT];
 static osThreadId_t g_task_safety_monitor_handle = NULL;
 
 /* DMA接收缓冲区定义在 uart_ring.c 中，此处不再重复定义 */
@@ -78,7 +79,13 @@ typedef enum {
     SAFETY_EVENT_Z_REF_UPPER = (1UL << 2),
     SAFETY_EVENT_Z_REF_LOWER = (1UL << 3),
     SAFETY_EVENT_Y_LIMIT2   = (1UL << 4),
-    SAFETY_EVENT_X_LEFT     = (1UL << 5)
+    SAFETY_EVENT_X_LEFT     = (1UL << 5),
+    SAFETY_EVENT_X2_RIGHT   = (1UL << 6),
+    SAFETY_EVENT_Z2_UPPER   = (1UL << 7),
+    SAFETY_EVENT_Y2_REF     = (1UL << 8),
+    SAFETY_EVENT_Z2_LOWER   = (1UL << 9),
+    SAFETY_EVENT_Y2_LIMIT   = (1UL << 10),
+    SAFETY_EVENT_X2_LEFT    = (1UL << 11)
 } SafetyMonitorEventBits_t;
 
 typedef enum {
@@ -88,6 +95,12 @@ typedef enum {
     SAFETY_EVENT_SLOT_Z_REF_LOWER,
     SAFETY_EVENT_SLOT_Y_LIMIT2,
     SAFETY_EVENT_SLOT_X_LEFT,
+    SAFETY_EVENT_SLOT_X2_RIGHT,
+    SAFETY_EVENT_SLOT_Z2_UPPER,
+    SAFETY_EVENT_SLOT_Y2_REF,
+    SAFETY_EVENT_SLOT_Z2_LOWER,
+    SAFETY_EVENT_SLOT_Y2_LIMIT,
+    SAFETY_EVENT_SLOT_X2_LEFT,
     SAFETY_EVENT_SLOT_COUNT
 } SafetyMonitorEventSlot_t;
 
@@ -114,17 +127,63 @@ static GPIO_PinState SafetyMonitor_ReadPinState(uint16_t gpio_pin);
 static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
                                                  SafetyMonitorEventSlot_t slot,
                                                  uint16_t gpio_pin);
-static void SafetyMonitor_HandleZReferenceEvent(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleZReferenceEvent(uint8_t arm,
+                                                SafetyMonitorEventSlot_t slot,
                                                 uint16_t gpio_pin);
-static void SafetyMonitor_HandleYLimit2Event(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleYLimit2Event(uint8_t arm,
+                                             SafetyMonitorEventSlot_t slot,
                                              uint16_t gpio_pin);
-static void SafetyMonitor_HandleXLeftLimitEvent(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleXLeftLimitEvent(uint8_t arm,
+                                                SafetyMonitorEventSlot_t slot,
                                                 uint16_t gpio_pin);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* ==========================================================================
+ * 四代机 PUL 引脚 AF 重映射（后写覆盖）
+ *   PB0 -> AF2_TIM3  (Z1, TIM3_CH3)   覆盖 MX_GPIO_Init 的普通输出
+ *   PB8 -> AF1_TIM16 (X1, TIM16_CH1) 覆盖 tim.c:526 MX_TIM4_Init 的 MspPostInit(AF2_TIM4)
+ *   PB9 -> AF1_TIM17 (X2, TIM17_CH1) 覆盖 tim.c:406 HAL_TIM_Base_MspInit(AF2_TIM4)
+ *   PF8 -> AF9_TIM13 (Y2, TIM13_CH1) 覆盖 MX_GPIO_Init 的普通输出
+ *   PF9 -> AF9_TIM14 (Z2, TIM14_CH1) 覆盖 MX_GPIO_Init 的普通输出
+ *
+ * 🔴 顺序硬约束：必须在 MX_GPIO_Init() 与全部 MX_TIMx_Init() 之后调用，
+ *    否则 AF 被生成代码改回去，现象是"新轴完全不动、无任何报错"。
+ *    gpio.c / tim.c 里的旧配置一行都不删，纯靠后写覆盖。
+ * ========================================================================== */
+static void Board_RemapPulPins(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;   /* 与 tim.c 现有 AF 配置口径一致 */
+
+  gpio.Pin = GPIO_PIN_0;
+  gpio.Alternate = GPIO_AF2_TIM3;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  gpio.Pin = GPIO_PIN_8;
+  gpio.Alternate = GPIO_AF1_TIM16;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  gpio.Pin = GPIO_PIN_9;
+  gpio.Alternate = GPIO_AF1_TIM17;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  gpio.Pin = GPIO_PIN_8;
+  gpio.Alternate = GPIO_AF9_TIM13;
+  HAL_GPIO_Init(GPIOF, &gpio);
+
+  gpio.Pin = GPIO_PIN_9;
+  gpio.Alternate = GPIO_AF9_TIM14;
+  HAL_GPIO_Init(GPIOF, &gpio);
+}
 
 /* ==================== USART2 发送硬件通路冒烟测试 ==================== */
 #define TEST_USART2_SEND_AA   0   /* 1=启用：main 中循环 DMA 发送 0xAA；0=关闭（正常程序） */
@@ -167,14 +226,14 @@ static void Test_USART2_SendAA_Loop(void)
 /**
   * @brief  生产流程下位机模拟冒烟测试（绕过状态机与通信，流程跑完进死循环）
   * @details 上电后顺序执行：
-  *          0. 复位回零（与正式回零同口径：Z 上行找 P05、X 负向找 P00、Y 正向找 P02，
+  *          0. 复位回零（与正式回零同口径：Z 上行找 P05、X 负向找 P03、Y 正向找 P16，
   *             触发即停并锚定 0，再走 X+600/Y-600 中心偏移到停靠点，离开传感器）
   *          1. 停靠点稳定 3 秒
-  *          2. 区域1：移到起点(-500,-270) → 测距→下降→放置→回升
+  *          2. 区域1：移到固定坐标(-600,365) → 测距→下降→放置→回升
   *             → 取珍珠棉(移到棉区)→测距→下降→吸棉→提棉回升
   *             → 盖珍珠棉(移回起点→下降→放棉)→再下压压紧→回升
   *          3. 回停靠点（零点）
-  *          4. 区域2：移到起点(350,550) → 与区域1完全相同的流程
+  *          4. 区域2：移到固定坐标(-600,0) → 与区域1完全相同的流程
   *          5. 回停靠点，进死循环喂狗
   *
   *          Z 轴方向约定（与 motor.c 一致）：正=CW=下降，负=CCW=上升。
@@ -192,8 +251,8 @@ static void Test_USART2_SendAA_Loop(void)
   */
 
 /* 测试参数（数值口径均与生产对应宏一致，见注释） */
-#define TEST_HOME_SPEED_X_RPM   80U      /* 与生产 CORNER_HOME_SPEED_RPM 一致 */
-#define TEST_HOME_SPEED_Y_RPM   160U     /* 生产 CORNER_HOME_SPEED_RPM*2 */
+#define TEST_HOME_SPEED_X_RPM   40U      /* 与生产 CORNER_HOME_SPEED_RPM 一致，半速档：80→40 */
+#define TEST_HOME_SPEED_Y_RPM   80U      /* 生产 CORNER_HOME_SPEED_RPM*2，半速档：160→80 */
 #define TEST_HOME_TIMEOUT_MS    40000U   /* 回零传感器等待超时（Y全程约15s，留足余量） */
 #define TEST_Z_HOME_TRAVEL_MM   120.0f   /* Z 上找窗口，覆盖最大下探深度（下参考约46mm） */
 #define TEST_XY_HOME_TRAVEL_MM  2000.0f  /* XY 找参考行程帽（=软件限位帽，触发即停） */
@@ -202,7 +261,7 @@ static void Test_USART2_SendAA_Loop(void)
 #define TEST_VACUUM_DELAY_MS    300U     /* 与 VACUUM_SUCTION/RELEASE_DELAY_MS 一致 */
 #define TEST_SETTLE_MS          500U     /* XY到位稳定等待，与 MOVE_SETTLE_DELAY_MS 一致 */
 
-/* 真空继电器（PF9）：低电平=吸附，高电平=关闭（与状态机 VacuumOn/Off 一致） */
+/* 真空继电器（PG14）：低电平=吸附，高电平=关闭（与状态机 VacuumOn/Off 一致） */
 #define TEST_VACUUM_ON()   HAL_GPIO_WritePin(VACUUM_RELAY_GPIO_Port, VACUUM_RELAY_Pin, GPIO_PIN_RESET)
 #define TEST_VACUUM_OFF()  HAL_GPIO_WritePin(VACUUM_RELAY_GPIO_Port, VACUUM_RELAY_Pin, GPIO_PIN_SET)
 
@@ -345,12 +404,12 @@ static void test_home_axis(MotorAxis_t axis, float travel_mm, uint16_t xl9555_bi
 static void test_move_xy_to(float target_x, float target_y)
 {
     float cur_x, cur_y;
-    Production_Motor_GetPosition(MOTOR_AXIS_X, &cur_x);
-    Production_Motor_GetPosition(MOTOR_AXIS_Y, &cur_y);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_X, target_x - cur_x);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Y, target_y - cur_y);
-    test_wait_axis(MOTOR_AXIS_X);
-    test_wait_axis(MOTOR_AXIS_Y);
+    Production_Motor_GetPosition(MOTOR_AXIS_X1, &cur_x);
+    Production_Motor_GetPosition(MOTOR_AXIS_Y1, &cur_y);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_X1, target_x - cur_x);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Y1, target_y - cur_y);
+    test_wait_axis(MOTOR_AXIS_X1);
+    test_wait_axis(MOTOR_AXIS_Y1);
     test_delay_ms(TEST_SETTLE_MS);
 }
 
@@ -368,45 +427,45 @@ static void test_zone_flow(float zone_x, float zone_y)
     distance = test_read_sensor();
     place_descent = (float)distance - 60.0f - 100.0f;
     if (place_descent < 2.0f) place_descent = 2.0f;
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, place_descent);
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, place_descent);
+    test_wait_axis(MOTOR_AXIS_Z1);
 
     /* 放置：关真空释放 */
     TEST_VACUUM_OFF();
     test_delay_ms(TEST_VACUUM_DELAY_MS);
 
     /* 回升（负=上升） */
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, -place_descent);
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, -place_descent);
+    test_wait_axis(MOTOR_AXIS_Z1);
 
-    /* 取珍珠棉：移到棉区 */
-    test_move_xy_to(FOAM_ZONE_X, FOAM_ZONE_Y);
+    /* 取珍珠棉：移到棉区（唯一固定棉区坐标） */
+    test_move_xy_to(-425.5f, 745.0f);
 
     /* 测距 → 下降到棉面（口径同生产 GETFOAM：测距-60，下限2mm） */
     distance = test_read_sensor();
     foam_descent = (float)distance - 60.0f;
     if (foam_descent < 2.0f) foam_descent = 2.0f;
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, foam_descent);
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, foam_descent);
+    test_wait_axis(MOTOR_AXIS_Z1);
 
     /* 吸棉 → 提棉回升 */
     TEST_VACUUM_ON();
     test_delay_ms(TEST_VACUUM_DELAY_MS);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, -foam_descent);
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, -foam_descent);
+    test_wait_axis(MOTOR_AXIS_Z1);
 
     /* 盖珍珠棉：移回区域起点，复用放置下降距离（同生产 COVER），放棉 */
     test_move_xy_to(zone_x, zone_y);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, place_descent);
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, place_descent);
+    test_wait_axis(MOTOR_AXIS_Z1);
     TEST_VACUUM_OFF();
     test_delay_ms(TEST_VACUUM_DELAY_MS);
 
     /* 再下压压紧珍珠棉 → 回升到安全位 */
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, TEST_FOAM_PRESS_MM);
-    test_wait_axis(MOTOR_AXIS_Z);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z, -(place_descent + TEST_FOAM_PRESS_MM));
-    test_wait_axis(MOTOR_AXIS_Z);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, TEST_FOAM_PRESS_MM);
+    test_wait_axis(MOTOR_AXIS_Z1);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Z1, -(place_descent + TEST_FOAM_PRESS_MM));
+    test_wait_axis(MOTOR_AXIS_Z1);
 }
 
 static void Test_MotorPulse_Loop(void)
@@ -415,7 +474,7 @@ static void Test_MotorPulse_Loop(void)
        后续生产栈调用会反复把 BASEPRI 屏蔽上，各等待循环里会持续清（test_unmask_irqs） */
     __set_BASEPRI(0U);
 
-    /* 初始化电机驱动和测距传感器（正常流程在 SortingStateMachine_Init 中调用，这里提前） */
+    /* 初始化电机驱动和测距传感器（正常流程在 SortingStateMachine_GlobalInit 中调用，这里提前） */
     Production_Motor_Init();
     Modbus_Sensor_Init();
 
@@ -431,46 +490,47 @@ static void Test_MotorPulse_Loop(void)
     /* Z 先行：负方向=上升，找上限位 P05，先把垂直轴抬到安全高度。
        位置窗口上界为 0（上参考点），直接发负向行程会被窗口拒绝，
        故先把账本预置为行程窗口值，让上行目标正好落在 0 */
-    Production_Motor_SetPosition(MOTOR_AXIS_Z, TEST_Z_HOME_TRAVEL_MM);
-    test_home_axis(MOTOR_AXIS_Z, -TEST_Z_HOME_TRAVEL_MM, XL9555_BIT_Z_UPPER);
+    Production_Motor_SetPosition(MOTOR_AXIS_Z1, TEST_Z_HOME_TRAVEL_MM);
+    test_home_axis(MOTOR_AXIS_Z1, -TEST_Z_HOME_TRAVEL_MM, XL9555_BIT_Z_UPPER);
 
     /* XY 角落回零：先降速（贴生产 CORNER_HOME_SPEED_RPM），避免高速冲过光电 */
-    Axis_SetSpeed_RPM(AXIS_X, TEST_HOME_SPEED_X_RPM);
-    Axis_SetSpeed_RPM(AXIS_Y, TEST_HOME_SPEED_Y_RPM);
-    test_home_axis(MOTOR_AXIS_X, -TEST_XY_HOME_TRAVEL_MM, XL9555_BIT_X_RIGHT);  /* X 负方向找 P00 */
-    test_home_axis(MOTOR_AXIS_Y,  TEST_XY_HOME_TRAVEL_MM, XL9555_BIT_Y_REF);    /* Y 正方向找 P02 */
+    Axis_SetSpeed_RPM(AXIS_X1, TEST_HOME_SPEED_X_RPM);
+    Axis_SetSpeed_RPM(AXIS_Y1, TEST_HOME_SPEED_Y_RPM);
+    test_home_axis(MOTOR_AXIS_X1, -TEST_XY_HOME_TRAVEL_MM, XL9555_BIT_X_RIGHT);  /* X 负方向找 P03 */
+    test_home_axis(MOTOR_AXIS_Y1,  TEST_XY_HOME_TRAVEL_MM, XL9555_BIT_Y_REF);    /* Y 正方向找 P16 */
 
-    /* 恢复生产默认速度（与 Production_Motor_Init 同一换算口径）：
-       X = 333mm/s*30*60/3200 ≈ 187RPM；Y = 666*61*60/3200 ≈ 762RPM，钳到 MOTOR_MAX_RPM_Y=400 */
-    Axis_SetSpeed_RPM(AXIS_X, 187U);
-    Axis_SetSpeed_RPM(AXIS_Y, 400U);
+    /* 恢复生产默认速度（半速档：原 187/400 各自减半为 93/200）
+       注：这两处硬编码已与当前生产基准(MOTOR_PROD_BASE_RPM_X/Y)不一致，
+       本次只按要求减半、未改变语义；如需严格对齐生产请改用那两个宏。 */
+    Axis_SetSpeed_RPM(AXIS_X1, 93U);
+    Axis_SetSpeed_RPM(AXIS_Y1, 200U);
 
     /* 与生产一致：触发点锚定 0 后走中心偏移，离开传感器到停靠点 */
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_X,  TEST_CENTER_OFFSET_MM);
-    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Y, -TEST_CENTER_OFFSET_MM);
-    test_wait_axis(MOTOR_AXIS_X);
-    test_wait_axis(MOTOR_AXIS_Y);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_X1,  TEST_CENTER_OFFSET_MM);
+    (void)Production_Motor_MoveRelative(MOTOR_AXIS_Y1, -TEST_CENTER_OFFSET_MM);
+    test_wait_axis(MOTOR_AXIS_X1);
+    test_wait_axis(MOTOR_AXIS_Y1);
 
     /* 停靠点（机械中心）即二代机实际零点：偏移到位后把账本重新锚定为 (0,0)，
        区域1/区域2/棉区坐标常量均以此零点为原点，直接当绝对坐标使用 */
-    Production_Motor_SetPosition(MOTOR_AXIS_X, 0.0f);
-    Production_Motor_SetPosition(MOTOR_AXIS_Y, 0.0f);
+    Production_Motor_SetPosition(MOTOR_AXIS_X1, 0.0f);
+    Production_Motor_SetPosition(MOTOR_AXIS_Y1, 0.0f);
 
     /* 记录零点停靠点：区域间统一先回这里再出发 */
-    Production_Motor_GetPosition(MOTOR_AXIS_X, &test_home_x);
-    Production_Motor_GetPosition(MOTOR_AXIS_Y, &test_home_y);
+    Production_Motor_GetPosition(MOTOR_AXIS_X1, &test_home_x);
+    Production_Motor_GetPosition(MOTOR_AXIS_Y1, &test_home_y);
 
     /* 稳定 3 秒后进入生产流程模拟 */
     test_delay_ms(3000U);
 
-    /* ===== 第一步：区域1（起点 -500,-270） ===== */
-    test_zone_flow(DYNAMIC_ZONE_UPPER_START_X, DYNAMIC_ZONE_UPPER_START_Y);
+    /* ===== 第一步：区域1（固定坐标 -600,365） ===== */
+    test_zone_flow(-600.0f, 365.0f);
 
     /* 区域1执行完，先回零点再执行区域2 */
     test_move_xy_to(test_home_x, test_home_y);
 
-    /* ===== 第二步：区域2（起点 350,550），流程与区域1相同 ===== */
-    test_zone_flow(DYNAMIC_ZONE_LOWER_START_X, DYNAMIC_ZONE_LOWER_START_Y);
+    /* ===== 第二步：区域2（固定坐标 -600,0），流程与区域1相同 ===== */
+    test_zone_flow(-600.0f, 0.0f);
 
     /* 全部完成，回零点 */
     test_move_xy_to(test_home_x, test_home_y);
@@ -521,7 +581,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  StackDiag_InitBoot(); /* capture reset source and retained overflow before pulse startup */
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -537,20 +597,46 @@ int main(void)
   MX_I2C3_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  /* 四代机：重映射 5 个 PUL 引脚 AF，再初始化新增 PWM 定时器。
+   * 🔴 顺序硬约束：必须在 MX_GPIO_Init() 与全部 MX_TIMx_Init() 之后（紧接 USER CODE BEGIN 2），
+   *    否则 AF 被生成代码改回去，现象是"新轴完全不动、无任何报错"。
+   *    被覆盖的生成代码：MX_TIM4_Init 的 MspPostInit(PB8→AF2_TIM4)、
+   *    HAL_TIM_Base_MspInit(PB9→AF2_TIM4)、MX_GPIO_Init(PB0/PF8→普通输出)。 */
+  Board_RemapPulPins();
+  MX_TIM13_Init();
+  MX_TIM16_Init();
+  MX_TIM17_Init();
+  MX_TIM14_Init();
 
   /* 延时确保 I2C 稳定后再初始化状态机 */
-				XL9555_Output_Init(0x0000U);
+				if (XL9555_Output_Init(0x0000U) != HAL_OK) {
+          Error_Handler(); /* no pulse output before verified startup directions */
+        }
 				HAL_Delay(100);
-				XL9555_Output_WritePin(0, 0, GPIO_PIN_RESET);
+				if (XL9555_Output_WritePin(0, 0, GPIO_PIN_RESET) != HAL_OK) {
+          Error_Handler();
+        }
 
 			/* 输入芯片（0x20）上电初始化：配置全端口为输入，并读入真实初始电平播种缓存。
 			 * 缺失时 last_valid 停在上电初值 0xFFFF，XL9555_ReadPin 恒返“未触发”，
 			 * 回零/限位全部失效（回零第1段轮询不到传感器会超时锁定 ERROR_POSITION_INVALID） */
 			(void)XL9555_Init();
-	      __HAL_TIM_SET_PRESCALER(&htim3, 22);
-	      __HAL_TIM_SET_AUTORELOAD(&htim3, 65535);
-	      HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
-      __HAL_TIM_SetCompare(&htim3, TIM_CHANNEL_4, 32767);
+	      /* Default conveyor speed: **28 mm/s (1.68 m/min)**.
+	       * 🔴 2026-10-12 带速实测修正：指令 1.5m/min 实测仅 **1.43m/min**（偏慢 4.67%），
+	       *    motor.c 里加了 CONVEYOR_SPEED_TRIM(=1.5/1.43) 补偿；本处上电默认寄存器随之重算：
+	       *    28mm/s 当前为 **PSC=2 / ARR=46090（CCR=23045）**，按换减速比后的实测比例校准。
+	       *    （改前 PSC=6 / ARR=56933（CCR=28467）——那组实测只有 1.43m/min。）
+	       * ⚠️ 这组寄存器与 motor.c 的 CONVEYOR_PULSE_FREQ_SCALE + CONVEYOR_SPEED_TRIM 联锁，
+	       *    改那两个宏时这里必须同步重算，否则上电默认带速会静默偏掉。
+	       * ⚠️ 追踪账本（拦截计算）的速度来源是 APP/production_types.h 的 DEFAULT_CONVEYOR_SPEED=28.0f。 */
+	      /* 四代机：传送带由 TIM3_CH4(PB1) 迁到 TIM4_CH1(PD12)。
+	       * TIM3/TIM4 同在 APB1、计数时钟相同 ⇒ PSC/ARR/CCR 数值沿用，带速不变。 */
+	      __HAL_TIM_SET_PRESCALER(&htim4, 2);
+	      __HAL_TIM_SET_AUTORELOAD(&htim4, 46090);
+	      if (!StackDiag_MotionBlocked()) {
+          HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
+        }
+	      __HAL_TIM_SetCompare(&htim4, TIM_CHANNEL_1, 23045);
 #if TEST_USART2_SEND_AA
       /* USART2 发送通路冒烟测试：循环 DMA 发送 0xAA，永不返回（不进 RTOS） */
       Test_USART2_SendAA_Loop();
@@ -559,14 +645,26 @@ int main(void)
       /* 生产流程模拟冒烟测试：上电回零 → 区域1/区域2 工艺模拟，跑完进死循环（不进 RTOS） */
       Test_MotorPulse_Loop();
 #endif
-  /* 初始化分拣状态机 */
-  SortingStateMachine_Init(&g_state_machine, &huart2);
+  /* 全局单例子模块只初始化一次，且必须在创建任何状态机实例之前。 */
+  SortingStateMachine_GlobalInit();
+
+  /* 初始化分拣状态机（四代机双臂：两实例都初始化，arm_id 在 Init 内即落定，
+   * 供真空/执行器按臂初始化使用；freertos.c 中两实例均进入运行循环。） */
+  for (uint8_t arm = 0U; arm < ARM_COUNT; arm++) {
+      SortingStateMachine_Init(&g_state_machine[arm], &huart2, arm);
+  }
 
   /* 初始化 UART DMA 环形缓冲 */
   uart_ring_init();
 
   /* 初始化 Shell 调试入口 */
   uart_app_init();
+
+  if (StackDiag_MotionBlocked()) {
+    for (uint8_t arm = 0U; arm < ARM_COUNT; arm++) {
+      SortingStateMachine_ForceFault(&g_state_machine[arm], (ErrorCode_t)StackDiag_FaultCode());
+    }
+  }
 
   /* 清除复位标志 */
   __HAL_RCC_CLEAR_RESET_FLAGS();
@@ -663,6 +761,12 @@ static uint32_t SafetyMonitor_PinToEventBit(uint16_t gpio_pin) {
         case Z_REF_LOWER_Pin: return SAFETY_EVENT_Z_REF_LOWER;
         case Y_LIMIT2_Pin:    return SAFETY_EVENT_Y_LIMIT2;
         case X_LEFT_Pin:      return SAFETY_EVENT_X_LEFT;
+        case X2_RIGHT_Pin:    return SAFETY_EVENT_X2_RIGHT;
+        case Z2_UPPER_Pin:    return SAFETY_EVENT_Z2_UPPER;
+        case Y2_REF_Pin:      return SAFETY_EVENT_Y2_REF;
+        case Z2_LOWER_Pin:    return SAFETY_EVENT_Z2_LOWER;
+        case Y2_LIMIT_Pin:    return SAFETY_EVENT_Y2_LIMIT;
+        case X2_LEFT_Pin:     return SAFETY_EVENT_X2_LEFT;
         default:              return 0UL;
     }
 }
@@ -675,6 +779,12 @@ static int8_t SafetyMonitor_PinToEventSlot(uint16_t gpio_pin) {
         case Z_REF_LOWER_Pin: return SAFETY_EVENT_SLOT_Z_REF_LOWER;
         case Y_LIMIT2_Pin:    return SAFETY_EVENT_SLOT_Y_LIMIT2;
         case X_LEFT_Pin:      return SAFETY_EVENT_SLOT_X_LEFT;
+        case X2_RIGHT_Pin:    return SAFETY_EVENT_SLOT_X2_RIGHT;
+        case Z2_UPPER_Pin:    return SAFETY_EVENT_SLOT_Z2_UPPER;
+        case Y2_REF_Pin:      return SAFETY_EVENT_SLOT_Y2_REF;
+        case Z2_LOWER_Pin:    return SAFETY_EVENT_SLOT_Z2_LOWER;
+        case Y2_LIMIT_Pin:    return SAFETY_EVENT_SLOT_Y2_LIMIT;
+        case X2_LEFT_Pin:     return SAFETY_EVENT_SLOT_X2_LEFT;
         default:              return -1;
     }
 }
@@ -682,12 +792,18 @@ static int8_t SafetyMonitor_PinToEventSlot(uint16_t gpio_pin) {
 static GPIO_PinState SafetyMonitor_ReadPinState(uint16_t gpio_pin) {
     uint8_t active;
     switch (gpio_pin) {
-        case XY_REF_X_Pin:    active = XL9555_ReadPin(XL9555_BIT_X_RIGHT);   break;  /* P00 */
-        case XY_REF_Y_Pin:    active = XL9555_ReadPin(XL9555_BIT_Y_REF);     break;  /* P02 */
+        case XY_REF_X_Pin:    active = XL9555_ReadPin(XL9555_BIT_X_RIGHT);   break;  /* P03 */
+        case XY_REF_Y_Pin:    active = XL9555_ReadPin(XL9555_BIT_Y_REF);     break;  /* P16 */
         case Z_REF_UPPER_Pin: active = XL9555_ReadPin(XL9555_BIT_Z_UPPER);   break;  /* P05 */
         case Z_REF_LOWER_Pin: active = XL9555_ReadPin(XL9555_BIT_Z_LOWER);   break;  /* P01 */
-        case Y_LIMIT2_Pin:    active = XL9555_ReadPin(XL9555_BIT_Y_LIMIT2);  break;  /* P03 */
+        case Y_LIMIT2_Pin:    active = XL9555_ReadPin(XL9555_BIT_Y_LIMIT2);  break;  /* P17 */
         case X_LEFT_Pin:      active = XL9555_ReadPin(XL9555_BIT_X_LEFT);    break;  /* P07 */
+        case X2_RIGHT_Pin:    active = XL9555_ReadPin(XL9555_BIT_X2_RIGHT);  break;  /* P02 */
+        case Z2_UPPER_Pin:    active = XL9555_ReadPin(XL9555_BIT_Z2_UPPER);  break;  /* P06 */
+        case Y2_REF_Pin:      active = XL9555_ReadPin(XL9555_BIT_Y2_REF);    break;  /* P13 */
+        case Z2_LOWER_Pin:    active = XL9555_ReadPin(XL9555_BIT_Z2_LOWER);  break;  /* P14 */
+        case Y2_LIMIT_Pin:    active = XL9555_ReadPin(XL9555_BIT_Y2_LIMIT);  break;  /* P15 */
+        case X2_LEFT_Pin:     active = XL9555_ReadPin(XL9555_BIT_X2_LEFT);   break;  /* P04 */
         default:              return GPIO_PIN_RESET;
     }
     /* XL9555_ReadPin 返回 1=激活（低电平），转换为 GPIO_PIN_RESET */
@@ -715,18 +831,30 @@ void SafetyMonitor_OnGpioExti(uint16_t gpio_pin) {
 
     if (gpio_pin == XY_REF_X_Pin) {
         g_safety_event_snapshots[slot].xy_in_slow_window =
-            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_X);
-        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_X);
+            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_X1);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_X1);
     } else if (gpio_pin == XY_REF_Y_Pin) {
         g_safety_event_snapshots[slot].xy_in_slow_window =
-            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_Y);
-        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Y);
+            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_Y1);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Y1);
+    } else if (gpio_pin == X2_RIGHT_Pin) {
+        /* 臂2 X 外侧回零限位（P02）：与臂1 P03 同一语义 */
+        g_safety_event_snapshots[slot].xy_in_slow_window =
+            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_X2);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_X2);
+    } else if (gpio_pin == Y2_REF_Pin) {
+        /* 臂2 Y 回零限位（P13）：与臂1 P16 同一语义 */
+        g_safety_event_snapshots[slot].xy_in_slow_window =
+            Production_Motor_IsXYReferenceInSlowWindow(MOTOR_AXIS_Y2);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Y2);
     } else if (gpio_pin == Z_REF_UPPER_Pin || gpio_pin == Z_REF_LOWER_Pin) {
-        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Z);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Z1);
+    } else if (gpio_pin == Z2_UPPER_Pin || gpio_pin == Z2_LOWER_Pin) {
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Z2);
     } else if (gpio_pin == Y_LIMIT2_Pin) {
-        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Y);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_Y1);
     } else if (gpio_pin == X_LEFT_Pin) {
-        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_X);
+        g_safety_event_snapshots[slot].trigger_pulses = Axis_GetCurrentPulses(AXIS_X1);
     }
 
     osThreadFlagsSet(g_task_safety_monitor_handle, event_bit);
@@ -735,21 +863,27 @@ void SafetyMonitor_OnGpioExti(uint16_t gpio_pin) {
 static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
                                                  SafetyMonitorEventSlot_t slot,
                                                  uint16_t gpio_pin) {
-    /* 角落回零模式下，传感器触发由状态机轮询处理，EXTI 事件直接跳过 */
-    if (g_state_machine.xy_ref_mode == XY_REF_MODE_CORNER_HOME) {
-        return;
-    }
-
     uint32_t now_tick;
     uint32_t event_tick;
     uint8_t event_in_slow_window;
     uint32_t trigger_pulses;
     uint8_t axis_state;
     Motor_Status_t commit_status;
+    /* 四代机双臂：X2/Y2 归到臂2；同一套处理逻辑，只换实例与引脚 */
+    uint8_t arm = (axis >= MOTOR_AXIS_X2) ? 1U : 0U;
+    uint16_t ref_x_pin = (arm == 0U) ? XY_REF_X_Pin : X2_RIGHT_Pin;
+    uint16_t ref_y_pin = (arm == 0U) ? XY_REF_Y_Pin : Y2_REF_Pin;
+    MotorAxis_t arm_x = AxisOf(arm, MOTOR_AXIS_X1);
+    MotorAxis_t arm_y = AxisOf(arm, MOTOR_AXIS_Y1);
 
-    axis_state = (axis == MOTOR_AXIS_X) ?
-                 g_state_machine.xy_ref_x_state :
-                 g_state_machine.xy_ref_y_state;
+    /* 角落回零模式下，传感器触发由状态机轮询处理，EXTI 事件直接跳过 */
+    if (g_state_machine[arm].xy_ref_mode == XY_REF_MODE_CORNER_HOME) {
+        return;
+    }
+
+    axis_state = MotorIsXAxis(axis) ?
+                 g_state_machine[arm].xy_ref_x_state :
+                 g_state_machine[arm].xy_ref_y_state;
 
     if (!Production_Motor_IsXYReferenceActive(axis)) {
         /* 非参考搜索状态下触发 = 硬限位事件（XY使能联动安全机制）：
@@ -764,27 +898,27 @@ static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
             return;   /* 毛刺，忽略 */
         }
         if (axis_state != XY_REF_AXIS_SOFT_HOME) {
-            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                      axis,
                                                      XY_REF_DIAG_UNEXPECTED_TRIGGER);
         }
-        Production_Motor_LatchXYLimitFault();
-        SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+        Production_Motor_LatchXYLimitFault(arm);
+        SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
         return;
     }
 
     event_in_slow_window = g_safety_event_snapshots[slot].xy_in_slow_window;
     if (!event_in_slow_window ||
         !Production_Motor_IsXYReferenceInSlowWindow(axis)) {
-        if (g_state_machine.xy_ref_active &&
+        if (g_state_machine[arm].xy_ref_active &&
             axis_state != XY_REF_AXIS_SOFT_HOME &&
             axis_state != XY_REF_AXIS_DONE &&
             axis_state != XY_REF_AXIS_ABORTED &&
             axis_state != XY_REF_AXIS_FAULT) {
-            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                      axis,
                                                      XY_REF_DIAG_UNEXPECTED_TRIGGER);
-            SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+            SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
         }
         return;
     }
@@ -796,7 +930,7 @@ static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
     }
 
     if (SafetyMonitor_ReadPinState(gpio_pin) != GPIO_PIN_SET) {
-        SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+        SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                  axis,
                                                  XY_REF_DIAG_DEBOUNCE_REJECTED);
         return;
@@ -804,34 +938,35 @@ static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
 
     if (!Production_Motor_IsXYReferenceActive(axis) ||
         !Production_Motor_IsXYReferenceInSlowWindow(axis)) {
-        axis_state = (axis == MOTOR_AXIS_X) ?
-                     g_state_machine.xy_ref_x_state :
-                     g_state_machine.xy_ref_y_state;
-        if (g_state_machine.xy_ref_active &&
+        axis_state = MotorIsXAxis(axis) ?
+                     g_state_machine[arm].xy_ref_x_state :
+                     g_state_machine[arm].xy_ref_y_state;
+        if (g_state_machine[arm].xy_ref_active &&
             axis_state != XY_REF_AXIS_SOFT_HOME &&
             axis_state != XY_REF_AXIS_DONE &&
             axis_state != XY_REF_AXIS_ABORTED &&
             axis_state != XY_REF_AXIS_FAULT) {
-            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                      axis,
                                                      XY_REF_DIAG_UNEXPECTED_TRIGGER);
-            SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+            SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
         }
         return;
     }
 
-    if (SafetyMonitor_ReadPinState(XY_REF_X_Pin) == GPIO_PIN_RESET &&
-        SafetyMonitor_ReadPinState(XY_REF_Y_Pin) == GPIO_PIN_RESET) {
+    /* 同一臂 X/Y 两路同时有效：结合该臂当前阶段判定是否合法 */
+    if (SafetyMonitor_ReadPinState(ref_x_pin) == GPIO_PIN_RESET &&
+        SafetyMonitor_ReadPinState(ref_y_pin) == GPIO_PIN_RESET) {
         uint8_t x_legal =
-            SortingStateMachine_IsXYReferenceLevelLegal(&g_state_machine, MOTOR_AXIS_X);
+            SortingStateMachine_IsXYReferenceLevelLegal(&g_state_machine[arm], arm_x);
         uint8_t y_legal =
-            SortingStateMachine_IsXYReferenceLevelLegal(&g_state_machine, MOTOR_AXIS_Y);
+            SortingStateMachine_IsXYReferenceLevelLegal(&g_state_machine[arm], arm_y);
 
         if (!x_legal || !y_legal) {
-            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+            SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                      MOTOR_AXIS_MAX,
                                                      XY_REF_DIAG_BOTH_ACTIVE);
-            SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+            SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
             return;
         }
     }
@@ -842,19 +977,22 @@ static void SafetyMonitor_HandleXYReferenceEvent(MotorAxis_t axis,
                                                           trigger_pulses,
                                                           event_tick);
     if (commit_status != MOTOR_OK) {
-        SortingStateMachine_RecordXYReferenceDiag(&g_state_machine,
+        SortingStateMachine_RecordXYReferenceDiag(&g_state_machine[arm],
                                                  axis,
                                                  XY_REF_DIAG_COMMIT_FAILED);
-        SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+        SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
     }
 }
 
-static void SafetyMonitor_HandleZReferenceEvent(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleZReferenceEvent(uint8_t arm,
+                                                SafetyMonitorEventSlot_t slot,
                                                 uint16_t gpio_pin) {
     uint32_t now_tick;
     uint32_t event_tick;
     uint32_t trigger_pulses;
     ZReferenceEventResult_t result;
+    uint16_t upper_pin = (arm == 0U) ? Z_REF_UPPER_Pin : Z2_UPPER_Pin;
+    uint16_t lower_pin = (arm == 0U) ? Z_REF_LOWER_Pin : Z2_LOWER_Pin;
 
     event_tick = g_safety_event_snapshots[slot].tick;
     now_tick = osKernelGetTickCount();
@@ -866,42 +1004,45 @@ static void SafetyMonitor_HandleZReferenceEvent(SafetyMonitorEventSlot_t slot,
         return;
     }
 
-    if (Production_Motor_ShouldIgnoreZReferenceEvent(gpio_pin)) {
+    if (Production_Motor_ShouldIgnoreZReferenceEvent(arm, gpio_pin)) {
         return;
     }
 
-    if (!Production_Motor_IsZReferenceActive()) {
+    if (!Production_Motor_IsZReferenceActive(arm)) {
         /* 非参考搜索期间：Z 上下限位触发均不报警、不失能。
-           P05 是停靠位（Z=0）合法触发；P01 失能保护按需求移除。 */
-        if (g_state_machine.vertical_adjust_pending) {
-            SortingStateMachine_HandleVerticalAdjustReferenceHit(&g_state_machine, gpio_pin);
+           上限位是停靠位（Z=0）合法触发；下限位失能保护按需求移除。 */
+        if (g_state_machine[arm].vertical_adjust_pending) {
+            SortingStateMachine_HandleVerticalAdjustReferenceHit(&g_state_machine[arm], gpio_pin);
         }
         return;
     }
 
-    /* 仅参考搜索期间校验：双传感器同时有效 = 传感器/接线故障 */
-    if (SafetyMonitor_ReadPinState(Z_REF_UPPER_Pin) == GPIO_PIN_RESET &&
-        SafetyMonitor_ReadPinState(Z_REF_LOWER_Pin) == GPIO_PIN_RESET) {
-        Production_Motor_SetZReferenceFaultReason(Z_REF_FAULT_BOTH_ACTIVE);
-        SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+    /* 仅参考搜索期间校验：同一臂的双传感器同时有效 = 传感器/接线故障 */
+    if (SafetyMonitor_ReadPinState(upper_pin) == GPIO_PIN_RESET &&
+        SafetyMonitor_ReadPinState(lower_pin) == GPIO_PIN_RESET) {
+        Production_Motor_SetZReferenceFaultReason(arm, Z_REF_FAULT_BOTH_ACTIVE);
+        SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
         return;
     }
 
-    trigger_pulses = Axis_GetCurrentPulses(AXIS_Z);
-    result = Production_Motor_HandleZReferenceEvent(gpio_pin,
+    trigger_pulses = Axis_GetCurrentPulses((Axis_ID_t)AxisOf(arm, MOTOR_AXIS_Z1));
+    result = Production_Motor_HandleZReferenceEvent(arm,
+                                                    gpio_pin,
                                                     trigger_pulses,
                                                     event_tick);
     if (result == Z_REF_EVENT_FAULT) {
-        SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+        SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
     }
 }
 
 /**
-  * @brief  Y轴普通限位 P03 事件处理（纯安全限位，不参与回零，回零参考仍为 P02）
+  * @brief  Y轴普通限位事件处理（纯安全限位，不参与回零）
+  * @param  arm: 机械臂编号 0=臂1(P17) 1=臂2(P15)
   * @note   对齐 Z 下限位语义：去抖确认后任何时刻触发均无条件锁存故障，
-  *         不做回零豁免——回零向 P02 方向运动，碰到 P03 即属异常，必须兜底
+  *         不做回零豁免——回零向回零参考方向运动，碰到普通限位即属异常，必须兜底
   */
-static void SafetyMonitor_HandleYLimit2Event(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleYLimit2Event(uint8_t arm,
+                                             SafetyMonitorEventSlot_t slot,
                                              uint16_t gpio_pin) {
     uint32_t now_tick;
     uint32_t event_tick;
@@ -917,16 +1058,18 @@ static void SafetyMonitor_HandleYLimit2Event(SafetyMonitorEventSlot_t slot,
         return;
     }
 
-    Production_Motor_LatchXYLimitFault();
-    SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+    Production_Motor_LatchXYLimitFault(arm);
+    SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
 }
 
 /**
-  * @brief  X轴左限位 P07 事件处理（纯安全限位，不参与回零，回零参考仍为 P00）
+  * @brief  X轴左限位事件处理（纯安全限位，不参与回零）
+  * @param  arm: 机械臂编号 0=臂1(P07) 1=臂2(P04)
   * @note   与 Y_LIMIT2 同一语义：去抖确认后急停 + XY失能锁存 + 锁存故障报警，
   *         解除唯一入口是上位机复位
   */
-static void SafetyMonitor_HandleXLeftLimitEvent(SafetyMonitorEventSlot_t slot,
+static void SafetyMonitor_HandleXLeftLimitEvent(uint8_t arm,
+                                                SafetyMonitorEventSlot_t slot,
                                                 uint16_t gpio_pin) {
     uint32_t now_tick;
     uint32_t event_tick;
@@ -942,8 +1085,8 @@ static void SafetyMonitor_HandleXLeftLimitEvent(SafetyMonitorEventSlot_t slot,
         return;
     }
 
-    Production_Motor_LatchXYLimitFault();
-    SortingStateMachine_ForceFault(&g_state_machine, ERROR_POSITION_INVALID);
+    Production_Motor_LatchXYLimitFault(arm);
+    SortingStateMachine_ForceFault(&g_state_machine[arm], ERROR_POSITION_INVALID);
 }
 
 /**
@@ -964,7 +1107,10 @@ void SafetyMonitor_TaskBody(void) {
     uint32_t flags = osThreadFlagsWait(
         (uint32_t)(SAFETY_EVENT_XY_REF_X | SAFETY_EVENT_XY_REF_Y |
                    SAFETY_EVENT_Z_REF_UPPER | SAFETY_EVENT_Z_REF_LOWER |
-                   SAFETY_EVENT_Y_LIMIT2 | SAFETY_EVENT_X_LEFT),
+                   SAFETY_EVENT_Y_LIMIT2 | SAFETY_EVENT_X_LEFT |
+                   SAFETY_EVENT_X2_RIGHT | SAFETY_EVENT_Z2_UPPER |
+                   SAFETY_EVENT_Y2_REF | SAFETY_EVENT_Z2_LOWER |
+                   SAFETY_EVENT_Y2_LIMIT | SAFETY_EVENT_X2_LEFT),
         osFlagsWaitAny, osWaitForever);
 
     if (flags & 0x80000000U) {
@@ -975,38 +1121,73 @@ void SafetyMonitor_TaskBody(void) {
     event_bits = flags;
 
     if ((event_bits & SAFETY_EVENT_XY_REF_X) != 0UL) {
-        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_X,
+        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_X1,
                                              SAFETY_EVENT_SLOT_XY_REF_X,
                                              XY_REF_X_Pin);
     }
     if ((event_bits & SAFETY_EVENT_XY_REF_Y) != 0UL) {
-        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_Y,
+        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_Y1,
                                              SAFETY_EVENT_SLOT_XY_REF_Y,
                                              XY_REF_Y_Pin);
     }
+    if ((event_bits & SAFETY_EVENT_X2_RIGHT) != 0UL) {
+        /* 臂2 X 外侧回零限位（P02）→ 与臂1 P03 同一处理链 */
+        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_X2,
+                                             SAFETY_EVENT_SLOT_X2_RIGHT,
+                                             X2_RIGHT_Pin);
+    }
+    if ((event_bits & SAFETY_EVENT_Y2_REF) != 0UL) {
+        /* 臂2 Y 回零限位（P13）→ 与臂1 P16 同一处理链 */
+        SafetyMonitor_HandleXYReferenceEvent(MOTOR_AXIS_Y2,
+                                             SAFETY_EVENT_SLOT_Y2_REF,
+                                             Y2_REF_Pin);
+    }
     if ((event_bits & SAFETY_EVENT_Z_REF_UPPER) != 0UL) {
-        SafetyMonitor_HandleZReferenceEvent(SAFETY_EVENT_SLOT_Z_REF_UPPER,
+        SafetyMonitor_HandleZReferenceEvent(0U,
+                                           SAFETY_EVENT_SLOT_Z_REF_UPPER,
                                            Z_REF_UPPER_Pin);
     }
     if ((event_bits & SAFETY_EVENT_Z_REF_LOWER) != 0UL) {
-        SafetyMonitor_HandleZReferenceEvent(SAFETY_EVENT_SLOT_Z_REF_LOWER,
+        SafetyMonitor_HandleZReferenceEvent(0U,
+                                           SAFETY_EVENT_SLOT_Z_REF_LOWER,
                                            Z_REF_LOWER_Pin);
     }
+    if ((event_bits & SAFETY_EVENT_Z2_UPPER) != 0UL) {
+        SafetyMonitor_HandleZReferenceEvent(1U,
+                                           SAFETY_EVENT_SLOT_Z2_UPPER,
+                                           Z2_UPPER_Pin);
+    }
+    if ((event_bits & SAFETY_EVENT_Z2_LOWER) != 0UL) {
+        SafetyMonitor_HandleZReferenceEvent(1U,
+                                           SAFETY_EVENT_SLOT_Z2_LOWER,
+                                           Z2_LOWER_Pin);
+    }
     if ((event_bits & SAFETY_EVENT_Y_LIMIT2) != 0UL) {
-        SafetyMonitor_HandleYLimit2Event(SAFETY_EVENT_SLOT_Y_LIMIT2,
+        SafetyMonitor_HandleYLimit2Event(0U,
+                                         SAFETY_EVENT_SLOT_Y_LIMIT2,
                                          Y_LIMIT2_Pin);
     }
     if ((event_bits & SAFETY_EVENT_X_LEFT) != 0UL) {
-        SafetyMonitor_HandleXLeftLimitEvent(SAFETY_EVENT_SLOT_X_LEFT,
+        SafetyMonitor_HandleXLeftLimitEvent(0U,
+                                            SAFETY_EVENT_SLOT_X_LEFT,
                                             X_LEFT_Pin);
+    }
+    if ((event_bits & SAFETY_EVENT_Y2_LIMIT) != 0UL) {
+        SafetyMonitor_HandleYLimit2Event(1U,
+                                         SAFETY_EVENT_SLOT_Y2_LIMIT,
+                                         Y2_LIMIT_Pin);
+    }
+    if ((event_bits & SAFETY_EVENT_X2_LEFT) != 0UL) {
+        SafetyMonitor_HandleXLeftLimitEvent(1U,
+                                            SAFETY_EVENT_SLOT_X2_LEFT,
+                                            X2_LEFT_Pin);
     }
 }
 
-void vApplicationStackOverflowHook(osThreadId_t task_id, const char *task_name)
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
-  (void)task_id;
-  (void)task_name;
-  for(;;);
+  (void)pcTaskName;
+  StackDiag_RecordOverflow(xTask); /* stop pulses, preserve evidence, reboot locked */
 }
 
 /* USER CODE END 4 */
@@ -1051,19 +1232,26 @@ void MPU_Config(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
-
+  StackDiag_SampleMspFromISR(); /* also covers HAL dispatcher/callback stack depth */
   /* USER CODE END Callback 0 */
   if (htim->Instance == TIM6)
   {
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-  if (htim->Instance == TIM4) {
-    Motor_TIM4_Callback();  /* X轴 */
+  /* 四代机六轴：一条定时器只服务一条轴；TIM4 已改作传送带，不挂回调 */
+  if (htim->Instance == TIM16) {
+    Motor_TIM16_Callback();  /* 臂1 X */
+  } else if (htim->Instance == TIM17) {
+    Motor_TIM17_Callback();  /* 臂2 X */
   } else if (htim->Instance == TIM8) {
-    Motor_TIM8_Callback();   /* Y轴 */
-  } else if (htim->Instance == TIM1) {
-    Motor_TIM1_Callback();   /* Z轴 */
+    Motor_TIM8_Callback();   /* 臂1 Y */
+  } else if (htim->Instance == TIM13) {
+    Motor_TIM13_Callback();  /* 臂2 Y */
+  } else if (htim->Instance == TIM3) {
+    Motor_TIM3_Callback();   /* 臂1 Z */
+  } else if (htim->Instance == TIM14) {
+    Motor_TIM14_Callback();  /* 臂2 Z */
   }
   /* USER CODE END Callback 1 */
 }

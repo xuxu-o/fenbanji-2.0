@@ -21,6 +21,93 @@
 #include "tim.h"
 
 /* USER CODE BEGIN 0 */
+/* ==========================================================================
+ * 四代机新增 4 路 PUL 定时器（手写，不打开 CubeMX / 不 Generate .ioc）
+ *   TIM13_CH1 -> PF8 -> Y2
+ *   TIM14_CH1 -> PF9 -> Z2
+ *   TIM16_CH1 -> PB8 -> X1
+ *   TIM17_CH1 -> PB9 -> X2
+ *
+ * 关键约束：
+ *  1) HAL_TIM_Base_MspInit() 是 CubeMX 生成的 5 分支 if-else（无 default），
+ *     传入 TIM13/14/16/17 时全不匹配、空转后 HAL_TIM_Base_Init 仍返回 HAL_OK。
+ *     因此必须【先手动开时钟】再调 HAL_TIM_Base_Init()，否则写寄存器被忽略，
+ *     现象是"初始化成功但新轴完全不动、无任何报错"。
+ *  2) GPIO AF 统一由 main.c 的 Board_RemapPulPins() 在所有 MX_TIMx_Init() 之后覆盖，
+ *     本处不碰 GPIO；也不改 HAL_TIM_Base_MspInit() 的生成骨架。
+ *  3) TIM13 与 TIM8 共用 TIM8_UP_TIM13_IRQn；TIM14 与 TIM8 共用
+ *     TIM8_TRG_COM_TIM14_IRQn。TIM16/17 使用独立 IRQ。
+ *  4) 省略 HAL_TIMEx_MasterConfigSynchronization：TRGO_RESET / 主从禁用本就是复位值，
+ *     且 TIM13/16/17 未必通过该 HAL 断言，跳过更稳。
+ * ========================================================================== */
+TIM_HandleTypeDef htim13;
+TIM_HandleTypeDef htim14;
+TIM_HandleTypeDef htim16;
+TIM_HandleTypeDef htim17;
+
+/**
+  * @brief  为新增定时器配置 PWM CH1（PSC/Period 与 MX_TIM4_Init 一致）
+  * @note   时钟必须先开，见上方约束 1。NVIC 只给 TIM16/17 配。
+  */
+static void Board_TIM_PWM_CH1_Init(TIM_HandleTypeDef *htim, TIM_TypeDef *instance)
+{
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  if (instance == TIM13)      { __HAL_RCC_TIM13_CLK_ENABLE(); }
+  else if (instance == TIM14) { __HAL_RCC_TIM14_CLK_ENABLE(); }
+  else if (instance == TIM16) { __HAL_RCC_TIM16_CLK_ENABLE(); }
+  else if (instance == TIM17) { __HAL_RCC_TIM17_CLK_ENABLE(); }
+
+  htim->Instance = instance;
+  htim->Init.Prescaler = 19;
+  htim->Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim->Init.Period = 65535;              /* 16 位定时器；Ramp_SetPeriod 内部已钳位 */
+  htim->Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(htim) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(htim, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(htim) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(htim, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  if (instance == TIM16)
+  {
+    HAL_NVIC_SetPriority(TIM16_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(TIM16_IRQn);
+  }
+  if (instance == TIM17)
+  {
+    HAL_NVIC_SetPriority(TIM17_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(TIM17_IRQn);
+  }
+  if (instance == TIM14)
+  {
+    HAL_NVIC_SetPriority(TIM8_TRG_COM_TIM14_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(TIM8_TRG_COM_TIM14_IRQn);
+  }
+}
+
+void MX_TIM13_Init(void) { Board_TIM_PWM_CH1_Init(&htim13, TIM13); }
+void MX_TIM14_Init(void) { Board_TIM_PWM_CH1_Init(&htim14, TIM14); }
+void MX_TIM16_Init(void) { Board_TIM_PWM_CH1_Init(&htim16, TIM16); }
+void MX_TIM17_Init(void) { Board_TIM_PWM_CH1_Init(&htim17, TIM17); }
 
 /* USER CODE END 0 */
 
@@ -47,7 +134,7 @@ void MX_TIM1_Init(void)
 
   /* USER CODE END TIM1_Init 1 */
   htim1.Instance = TIM1;
-  htim1.Init.Prescaler = 0;
+  htim1.Init.Prescaler = 19;
   htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim1.Init.Period = 65535;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -123,11 +210,16 @@ void MX_TIM3_Init(void)
 
   /* USER CODE BEGIN TIM3_Init 1 */
 
+  /* ⚠️ TIM3 是传送带脉冲（CH4），但这里的 Prescaler/Period 只是 CubeMX 默认值：
+   *    真正的上电默认档在 main.c 的 USER CODE BEGIN 2 里重新写入（当前 50mm/s：
+   *    PSC=3/ARR=49816），运行时再由 motor.c 的 Conveyor_Apply() 按带速改写。
+   *    改脉冲当量倍数（motor.c 的 CONVEYOR_PULSE_FREQ_SCALE）时不必动这里。 */
+
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 22;
+  htim3.Init.Prescaler = 9;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim3.Init.Period = 65535;
+  htim3.Init.Period = 59780;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
@@ -158,7 +250,12 @@ void MX_TIM3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM3_Init 2 */
-
+  /* 四代机 Z1 = PB0 / TIM3_CH3：补配 CH3。
+   * 上面的 CH4 是三代机传送带遗留配置，不 Start 就不出脉冲，保留不动（最小改动）。 */
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END TIM3_Init 2 */
   HAL_TIM_MspPostInit(&htim3);
 
@@ -179,7 +276,7 @@ void MX_TIM4_Init(void)
 
   /* USER CODE END TIM4_Init 1 */
   htim4.Instance = TIM4;
-  htim4.Init.Prescaler = 0;
+  htim4.Init.Prescaler = 19;
   htim4.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim4.Init.Period = 65535;
   htim4.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -238,7 +335,7 @@ void MX_TIM8_Init(void)
 
   /* USER CODE END TIM8_Init 1 */
   htim8.Instance = TIM8;
-  htim8.Init.Prescaler = 0;
+  htim8.Init.Prescaler = 19;
   htim8.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim8.Init.Period = 65535;
   htim8.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;

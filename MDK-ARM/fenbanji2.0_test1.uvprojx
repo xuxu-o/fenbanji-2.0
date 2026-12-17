@@ -16,8 +16,8 @@
         <TargetCommonOption>
           <Device>STM32H743ZGTx</Device>
           <Vendor>STMicroelectronics</Vendor>
-          <PackID>Keil.STM32H7xx_DFP.4.1.3</PackID>
-          <PackURL>https://www.keil.com/pack/</PackURL>
+          <PackID>Keil.STM32H7xx_DFP.2.8.0</PackID>
+          <PackURL>http://www.keil.com/pack/</PackURL>
           <Cpu>IRAM(0x20000000-0x2001FFFF) IRAM2(0x24000000-0x2407FFFF) IROM(0x8000000-0x807FFFF) IROM2(0x8100000-0x817FFFF) CLOCK(12000000) FPU3(DFPU) CPUTYPE("Cortex-M7") ELITTLE TZ</Cpu>
           <FlashUtilSpec></FlashUtilSpec>
           <StartupFile></StartupFile>
@@ -401,9 +401,14 @@
               <FilePath>../Core/Src/main.c</FilePath>
             </File>
             <File>
-              <FileName>gpio.c</FileName>
+              <FileName>freertos.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../Core/Src/gpio.c</FilePath>
+              <FilePath>../Core/Src/freertos.c</FilePath>
+            </File>
+            <File>
+              <FileName>dma.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/dma.c</FilePath>
               <FileOption>
                 <CommonProperty>
                   <UseCPPCompiler>2</UseCPPCompiler>
@@ -456,14 +461,9 @@
               </FileOption>
             </File>
             <File>
-              <FileName>freertos.c</FileName>
+              <FileName>gpio.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../Core/Src/freertos.c</FilePath>
-            </File>
-            <File>
-              <FileName>dma.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>../Core/Src/dma.c</FilePath>
+              <FilePath>../Core/Src/gpio.c</FilePath>
               <FileOption>
                 <CommonProperty>
                   <UseCPPCompiler>2</UseCPPCompiler>
@@ -996,16 +996,6 @@
               <FilePath>../APP/rival_protocol.c</FilePath>
             </File>
             <File>
-              <FileName>dynamic_zone_planner.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\APP\dynamic_zone_planner.c</FilePath>
-            </File>
-            <File>
-              <FileName>dynamic_zone_planner.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>..\APP\dynamic_zone_planner.h</FilePath>
-            </File>
-            <File>
               <FileName>XL9555.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\APP\XL9555.c</FilePath>
@@ -1024,6 +1014,11 @@
               <FileName>xl9555_output.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\APP\xl9555_output.h</FilePath>
+            </File>
+            <File>
+              <FileName>production_types.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\APP\production_types.h</FilePath>
             </File>
           </Files>
         </Group>

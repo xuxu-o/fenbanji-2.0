@@ -20,6 +20,7 @@
   *   STOP  - 停止所有电机
   *   ZERO  - 将当前位置标定为软件零点
   *   XYZ   - 三轴相对位移（同步XY后走Z）: XYZ <dx> <dy> <dz>
+  *   RAMP  - 回显三轴加减速/PSC 时序快照（用于自证起步频率真的生效）
   *
   * 【使用示例】
   *   > X 30            // X轴正向移动30mm
@@ -30,6 +31,7 @@
   *   > STOP            // 停止所有电机
   *   > ZERO            // 将当前位置设为软件零点
   *   > XYZ 5 10 0      // XY同步相对移动：X+5mm，Y+10mm，Z不动
+  *   > RAMP            // 回显各轴 PSC/ARR/起步频率
   *
   ******************************************************************************
   */
@@ -48,7 +50,7 @@
 #include <string.h>
 
 /* External variables --------------------------------------------------------*/
-extern SortingStateMachine_t g_state_machine;
+extern SortingStateMachine_t g_state_machine[ARM_COUNT];
 
 /* Private variables ---------------------------------------------------------*/
 
@@ -61,8 +63,8 @@ static void Uart_Write(const char *str) {
 }
 
 static int Shell_IsManualMotionAllowed(void) {
-    return (g_state_machine.sys_state == SYS_STATE_STANDBY ||
-            g_state_machine.sys_state == SYS_STATE_PAUSE);
+    return (g_state_machine[0].sys_state == SYS_STATE_STANDBY ||
+            g_state_machine[0].sys_state == SYS_STATE_PAUSE);
 }
 /* Shell 手动运动只允许在 STANDBY/PAUSE 下执行。
  * 原因很简单：RUNNING/HOMING/ERROR/ESTOP 时再从调试口硬插运动命令，现场一定乱套。 */
@@ -74,8 +76,8 @@ static int Shell_WaitAxisReached(MotorAxis_t axis, uint32_t timeout_ms) {
     /* Shell 等待函数是“联调时的阻塞等待”，不是生产态主循环逻辑。
      * 一旦系统进 ERROR/ESTOP 或超时，就立刻返回失败给命令调用者。 */
     while (!Production_Motor_IsReached(axis)) {
-        if (g_state_machine.sys_state == SYS_STATE_ERROR ||
-            g_state_machine.sys_state == SYS_STATE_ESTOP) {
+        if (g_state_machine[0].sys_state == SYS_STATE_ERROR ||
+            g_state_machine[0].sys_state == SYS_STATE_ESTOP) {
             return -1;
         }
 
@@ -94,8 +96,8 @@ static int Shell_WaitAxesReached(uint8_t axis_mask, uint32_t timeout_ms) {
     TickType_t timeout_ticks = (timeout_ms);
 
     while (!Production_Motor_WaitMultiAxis(axis_mask)) {
-        if (g_state_machine.sys_state == SYS_STATE_ERROR ||
-            g_state_machine.sys_state == SYS_STATE_ESTOP) {
+        if (g_state_machine[0].sys_state == SYS_STATE_ERROR ||
+            g_state_machine[0].sys_state == SYS_STATE_ESTOP) {
             return -1;
         }
 
@@ -147,7 +149,7 @@ static int Cmd_X(int argc, char *argv[]) {
     Shell_Print(buf);
 
     /* 使用Production层API，检查返回值 */
-    Motor_Status_t status = Production_Motor_MoveRelative(MOTOR_AXIS_X, dx);
+    Motor_Status_t status = Production_Motor_MoveRelative(MOTOR_AXIS_X1, dx);
     if (status == MOTOR_INVALID_PARAM) {
         Shell_Print("FAIL (out of range)\r\n");
         return -1;
@@ -158,7 +160,7 @@ static int Cmd_X(int argc, char *argv[]) {
     }
 
     /* 检查系统故障标志 */
-    if (g_state_machine.sys_state == SYS_STATE_ERROR) {
+    if (g_state_machine[0].sys_state == SYS_STATE_ERROR) {
         Shell_Print("FAIL (system error)\r\n");
         return -1;
     }
@@ -184,7 +186,7 @@ static int Cmd_Y(int argc, char *argv[]) {
 
     /* Y轴常驻使能，无刹车，无需PrepareVertical流程 */
     /* 直接执行移动，检查返回值 */
-    Motor_Status_t status = Production_Motor_MoveRelative(MOTOR_AXIS_Y, dy);
+    Motor_Status_t status = Production_Motor_MoveRelative(MOTOR_AXIS_Y1, dy);
     if (status == MOTOR_INVALID_PARAM) {
         Shell_Print("FAIL (out of range)\r\n");
         return -1;
@@ -195,7 +197,7 @@ static int Cmd_Y(int argc, char *argv[]) {
     }
 
     /* 检查系统故障标志 */
-    if (g_state_machine.sys_state == SYS_STATE_ERROR) {
+    if (g_state_machine[0].sys_state == SYS_STATE_ERROR) {
         Shell_Print("FAIL (system error)\r\n");
         return -1;
     }
@@ -224,22 +226,22 @@ static int Cmd_Z(int argc, char *argv[]) {
     Shell_Print("...12345677654321 ");
 
     /* 执行移动，检查返回值 */
-    Motor_Status_t move_status = Production_Motor_MoveRelative(MOTOR_AXIS_Z, dz);
+    Motor_Status_t move_status = Production_Motor_MoveRelative(MOTOR_AXIS_Z1, dz);
     if (move_status == MOTOR_INVALID_PARAM) {
         Shell_Print("FAIL (out of range)\r\n");
-        Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+        Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
         return -1;
     }
     if (move_status != MOTOR_OK) {
         Shell_Print("FAIL (motor error)\r\n");
-        Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+        Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
         return -1;
     }
 
     /* 检查系统故障标志 */
-    if (g_state_machine.sys_state == SYS_STATE_ERROR) {
+    if (g_state_machine[0].sys_state == SYS_STATE_ERROR) {
         Shell_Print("FAIL (system error)\r\n");
-        Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+        Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
         return -1;
     }
 
@@ -263,9 +265,9 @@ static int Cmd_Pos(int argc, char *argv[]) {
 
     /* 获取三轴位置 */
     float x, y, z;
-    Production_Motor_GetPosition(MOTOR_AXIS_X, &x);
-    Production_Motor_GetPosition(MOTOR_AXIS_Y, &y);
-    Production_Motor_GetPosition(MOTOR_AXIS_Z, &z);
+    Production_Motor_GetPosition(MOTOR_AXIS_X1, &x);
+    Production_Motor_GetPosition(MOTOR_AXIS_Y1, &y);
+    Production_Motor_GetPosition(MOTOR_AXIS_Z1, &z);
 
     /* 格式化输出 */
     char buf[64];
@@ -276,9 +278,9 @@ static int Cmd_Pos(int argc, char *argv[]) {
 }
 
 /**
-  * @brief  HOME命令：三轴归零
+  * @brief  HOME命令：两臂六轴归零
   * @note   【命令格式】HOME
-  * @note   【功能说明】三轴并行归零到(0,0,0)
+  * @note   【功能说明】两臂各三轴并行归零到(0,0,0)
   * @note   这是旧式软件归零调试口，不等价于当前正式生产态的参考闭环 HOMING。
   */
 static int Cmd_Home(int argc, char *argv[]) {
@@ -322,9 +324,9 @@ static int Cmd_Zero(int argc, char *argv[]) {
     }
 
     float x, y, z;
-    Production_Motor_GetPosition(MOTOR_AXIS_X, &x);
-    Production_Motor_GetPosition(MOTOR_AXIS_Y, &y);
-    Production_Motor_GetPosition(MOTOR_AXIS_Z, &z);
+    Production_Motor_GetPosition(MOTOR_AXIS_X1, &x);
+    Production_Motor_GetPosition(MOTOR_AXIS_Y1, &y);
+    Production_Motor_GetPosition(MOTOR_AXIS_Z1, &z);
 
     Motor_Status_t status = Production_Motor_SetCurrentPositionAsZero();
     if (status == MOTOR_BUSY) {
@@ -372,7 +374,7 @@ static int Cmd_XYZ(int argc, char *argv[]) {
     uint8_t xy_mask = 0;
 
     if (dx != 0.0f) {
-        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_X, dx);
+        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_X1, dx);
         if (st == MOTOR_INVALID_PARAM) {
             Shell_Print("  X FAIL (out of range)\r\n");
             return -1;
@@ -385,7 +387,7 @@ static int Cmd_XYZ(int argc, char *argv[]) {
     }
 
     if (dy != 0.0f) {
-        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_Y, dy);
+        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_Y1, dy);
         if (st == MOTOR_INVALID_PARAM) {
             Shell_Print("  Y FAIL (out of range)\r\n");
             return -1;
@@ -406,26 +408,60 @@ static int Cmd_XYZ(int argc, char *argv[]) {
 
     if (dz != 0.0f) {
         /* Z轴始终使能、无抱闸，直接下发移动 */
-        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_Z, dz);
+        Motor_Status_t st = Production_Motor_MoveRelative(MOTOR_AXIS_Z1, dz);
         if (st == MOTOR_INVALID_PARAM) {
             Shell_Print("  Z FAIL (out of range)\r\n");
-            Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+            Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
             return -1;
         }
         if (st != MOTOR_OK) {
             Shell_Print("  Z FAIL (motor error)\r\n");
-            Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+            Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
             return -1;
         }
 
-        if (Shell_WaitAxisReached(MOTOR_AXIS_Z, SHELL_MOVE_TIMEOUT_MS) != 0) {
+        if (Shell_WaitAxisReached(MOTOR_AXIS_Z1, SHELL_MOVE_TIMEOUT_MS) != 0) {
             Shell_Print("  Z FAIL (wait)\r\n");
-            Production_Motor_FinishVertical(MOTOR_AXIS_Z);
+            Production_Motor_FinishVertical(MOTOR_AXIS_Z1);
             return -1;
         }
     }
 
     Shell_Print("XYZ OK\r\n");
+    return 0;
+}
+
+/**
+  * @brief  RAMP命令：回显三轴加减速/脉冲定时器时序快照
+  * @note   【命令格式】RAMP
+  * @note   【功能说明】用于在硬件上自证"起步频率 / PSC"这类时序参数真的生效：
+  *         - psc 必须回读为 9、clk 必须为 20000000，否则实际频率会是命令值的 10 倍；
+  *         - start 是斜坡起点 ARR，cruise 是巡航 ARR，两者比值决定斜坡长度；
+  *         - 收尾刹停线速度 ≈ clk/(start+1) 换算到该轴的 mm/s。
+  * @note   只读命令，不触发任何运动。
+  */
+static int Cmd_Ramp(int argc, char *argv[]) {
+    static const char* axis_names[3] = { "X", "Y", "Z" };
+    char buf[128];
+
+    (void)argc; (void)argv;
+
+    for (uint8_t i = 0U; i < 3U; i++) {
+        Motor_RampDiag_t d;
+
+        if (Motor_GetRampDiag((Axis_ID_t)i, &d) == 0U) {
+            continue;
+        }
+
+        snprintf(buf, sizeof(buf),
+                 "%s psc=%lu clk=%luHz rpm=%u start=%luHz/ARR%lu cruise=ARR%lu arr=%lu\r\n",
+                 axis_names[i],
+                 (unsigned long)d.psc, (unsigned long)d.tim_clk, (unsigned)d.rpm,
+                 (unsigned long)d.start_freq_hz, (unsigned long)d.start_period,
+                 (unsigned long)d.cruise_period, (unsigned long)d.arr);
+        Shell_Print(buf);
+    }
+
     return 0;
 }
 
@@ -464,6 +500,7 @@ void uart_app_init(void) {
     Shell_Register("STOP",  Cmd_Stop,  "Emergency stop all axes");
     Shell_Register("ZERO",  Cmd_Zero,  "Set current XYZ position as software zero");
     Shell_Register("XYZ",   Cmd_XYZ,   "Move to absolute pos: XYZ <x> <y> <z>");
+    Shell_Register("RAMP",  Cmd_Ramp,  "Dump per-axis ramp/PSC timing snapshot");
 }
 
 /**

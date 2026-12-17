@@ -44,6 +44,7 @@ typedef enum {
     /* ---- 上位机 → 下位机 ---- */
     CMD_QUERY_IDENTITY      = 0x01,   /**< 查询身份（连接后第一条） */
     CMD_HEARTBEAT           = 0x02,   /**< 心跳（每秒一次） */
+    CMD_HEARTBEAT_ALL       = 0x03,   /**< 整机心跳：一次返回两臂状态（应答0x83） */
     CMD_QUERY_FULL_STATUS   = 0x10,   /**< 查询完整状态 */
     CMD_START_PRODUCTION    = 0x20,   /**< 开始生产 */
     CMD_PAUSE_PRODUCTION    = 0x21,   /**< 暂停生产 */
@@ -56,12 +57,49 @@ typedef enum {
     CMD_CONVEYOR_CONTROL    = 0x40,   /**< 传送带控制 */
     CMD_SET_DIGITAL_OUTPUT  = 0x50,   /**< 设置数字输出 */
     CMD_SEND_VISION_COORD   = 0x60,   /**< 发送视觉坐标 */
+    CMD_SET_FOAM_STATUS     = 0x61,   /**< 设置五个区域珍珠棉状态（2026-11-16 由 6B 改 5B） */
+    CMD_CANCEL_PICKUP       = 0x62,   /**< 按区取消抓取（1B payload=zone_id 1~5；2026-11-17 由 0B 改为按区；应答 0xE2） */
+    CMD_QUERY_ENGINEERING_PARAMS = 0x63, /**< 工程参数读取：地址1、空payload，应答0xE3 */
+    CMD_SET_ENGINEERING_PARAM    = 0x64, /**< 工程参数单项写入：地址1、id+int32微米，应答0xE4 */
     CMD_QUERY_AXIS_STATUS   = 0x71,   /**< 查询轴状态 */
     CMD_QUERY_IO            = 0x72,   /**< 查询 IO 状态 */
+    CMD_QUERY_DIAG          = 0x73,   /**< 查询 RS485 链路诊断计数（仅调试，0x73） */
+    CMD_QUERY_DIAG_TRACE    = 0x74,   /**< 分页读取 RAM 通讯事件记录（应答 0xF4） */
+    CMD_QUERY_DIRECTION_DIAG = 0x75,  /**< 方向校验RAM快照，60字节，应答0xF5 */
+    CMD_QUERY_STACK_DIAG     = 0x76,  /**< v2栈诊断：页0=116B，页1=112B，应答0xF6 */
+    CMD_DIRECTION_TRACE     = 0x77,  /**< 控制方向异常/关联快照上报；主动帧0xF7 */
 
     /* ---- 下位机 → 上位机（主动上报） ---- */
     CMD_UNSOLICITED_STATUS  = 0xF0,   /**< 主动状态推送 */
+    /* 事件型 ACK 的载体命令码：本身不是上位机下发的命令，
+     * 由 Production_UART_SendACK() 取 CMD|0x80 = 0xFE 主动发出。
+     * 帧格式仍是标准 2 字节 ACK，不新增帧类型；payload = [result_code, zone_id]。
+     * 0x7E 在原命令表空闲，且 0xFE 不与帧头 AA55 冲突（本协议无字节转义）。 */
+    CMD_EVENT_ZONE_FULL     = 0x7E,   /**< 区域满框/解除事件（响应码 0xFE） */
 } UartCommand_t;
+
+/* 工程维护参数：臂号编码在参数ID中，所有请求只发地址1，不广播。
+ * 读取成功：[result=0, version=1, count=9] + 9 * [id(1), value_um(4 LE)]。
+ * 写入请求：[id(1), absolute_value_um(4 LE)]，只修改该项。
+ * 写入成功：[result=0, stage=2, id(1), actual_value_um(4 LE)]。
+ * 任一请求失败：沿用2字节ACK [result, stage=2]。 */
+#define ENGINEERING_PARAMS_VERSION       1U
+#define ENGINEERING_PARAM_COUNT          9U
+#define ENGINEERING_PARAM_ENTRY_LEN      5U
+#define ENGINEERING_PARAMS_REPLY_LEN     (3U + ENGINEERING_PARAM_COUNT * ENGINEERING_PARAM_ENTRY_LEN)
+#define ENGINEERING_PARAM_SET_REPLY_LEN  7U
+
+typedef enum {
+    ENGINEERING_PARAM_SENSOR_HEIGHT_ARM1 = 0x01, /**< 0~200mm */
+    ENGINEERING_PARAM_SENSOR_HEIGHT_ARM2 = 0x02,
+    ENGINEERING_PARAM_PICKUP_EXTRA_ARM1  = 0x03, /**< 0~50mm */
+    ENGINEERING_PARAM_PICKUP_EXTRA_ARM2  = 0x04,
+    ENGINEERING_PARAM_FOAM_EXTRA_ARM1    = 0x05, /**< 0~50mm */
+    ENGINEERING_PARAM_FOAM_EXTRA_ARM2    = 0x06,
+    ENGINEERING_PARAM_CAMERA_OFFSET     = 0x07, /**< 两臂共用，0~2000mm，仅整毫米 */
+    ENGINEERING_PARAM_X_COMP_ARM1       = 0x08, /**< -200~+200mm */
+    ENGINEERING_PARAM_X_COMP_ARM2       = 0x09
+} EngineeringParamId_t;
 
 /* ============================================================================
  *  设备状态码 — 与 Python DeviceState 完全对齐
@@ -152,7 +190,11 @@ typedef enum {
     ACK_RESULT_OUT_OF_RANGE     = 0x05,
     ACK_RESULT_INVALID_PARAM    = 0x06,
     ACK_RESULT_BUSY_TRANSITION  = 0x07,
-    ACK_RESULT_QUEUE_FULL       = 0x08
+    ACK_RESULT_QUEUE_FULL       = 0x08,
+    /* 事件型 ACK 专用：响应码 0xFE（= CMD_EVENT_ZONE_FULL|0x80）的 payload[0]。
+     * 0x09 = 区域满框；0x00(ACCEPTED) = 该区域已解除满框。
+     * 只对 0xFE 这一帧按事件码解释，其余命令的 ACK 语义不变。 */
+    ACK_RESULT_ZONE_FULL        = 0x09
 } AckResultCode_t;
 
 typedef enum {
@@ -206,16 +248,36 @@ typedef struct {
 } __attribute__((packed)) ConveyorControlPacket_t;
 
 /**
-  * @brief  视觉坐标 payload (CMD_SEND_VISION_COORDINATE 0x60)
-  * @note   扩展为13字节：zone_id + camera_x + length_x + width_y
-  *         length_x/width_y 用于动态区域规划
+  * @brief  视觉坐标 payload (CMD_SEND_VISION_COORD 0x60)
+  * @note   共7字节：zone_id(1B) + camera_x(4B float, 小端序) + new_material_flag(1B) + orientation_flag(1B)
+  *         动态区域规划已移除，上位机不再发送物料尺寸；
+  *         一个 zone_id(1~5) 对应一个固定区域（2026-11-16 区域规划：5 物料区）
+  *         2026-11-12 量纲闭环：视觉侧先把算法内部的归一化 [-1,1] 线性映射为
+  *            [-600,600] mm（1:1，k=600）后发帧；本帧 camera_x 收到的仍是毫米，
+ *            下位机不做归一化反变换，仍走 ic.c 的 机台X = 视觉X + VISION_X_ORIGIN_OFFSET_MM。
+ *            🔴 2026-11-18 该偏移现场改 363.5 → 0、越界半宽 550 → 570（电气未接、A1/A2 未标定，先按新值走）；
+ *               同日视觉X与机台X 改为同相，换算**去掉负号**（原 −视觉X → 视觉X）；
+ *               视觉组 [-1,1]→[-600,600]mm 映射口径不变，电气接通后 A4/A5 一并实测重标。
+ *         2026-09-30 新增 orientation_flag（旋转控制）：
+ *           0 = 横板，1 = 竖板（PF12=转动控制引脚，默认低电平=断电=默认姿态）。
+ *         🔴 2026-11-16 横竖板对调（下位机改法 2，本字段语义/发法不变）：
+ *           0 = 横板 → 下位机在取出时转 H、抬起即回 L；1 = 竖板 → 全程不转；棉区横放。
+ *           视觉侧照旧按板型发 0/1 即可，**不要**反过来发。
+  *         ⚠️ 长度校验是严格的 `payload_len == sizeof()`，上位机必须同步改成 7 字节；
+  *            仍发 6 字节会被直接判成 ACK_RESULT_INVALID_PARAM。
   */
 typedef struct {
-    uint8_t zone_id;            /**< 物料种类ID (上位机发送的zone_id) */
+    uint8_t zone_id;            /**< 区域ID (1~5，一个ID对应一个固定区域) */
     float   camera_x;           /**< 视觉X坐标 (mm) */
-    float   length_x;           /**< 物料X方向尺寸 (mm) */
-    float   width_y;            /**< 物料Y方向尺寸 (mm) */
+    uint8_t new_material_flag;  /**< 1=LRU新物料替换，0=其他情况 */
+    uint8_t orientation_flag;   /**< 0=横板(默认)，1=竖板（需 PF12 转动控制） */
 } __attribute__((packed)) VisionCoordinatePacket_t;
+/** Payload for CMD_SET_FOAM_STATUS (0x61): 共 5B，channel N*10 + state (0=skip foam, 1=need foam)，N=1~5。
+ *  ⚠️ 2026-11-16 由 6B 改 5B（5 个物料区）；视觉组须同批改发 5B，否则被判 INVALID_PARAM。 */
+typedef struct {
+    uint8_t channel_status[5];
+} __attribute__((packed)) FoamStatusPacket_t;
+
 
 /**
   * @brief  样品分拣完成通知 (通过 0xF0 主动上报)
@@ -261,6 +323,9 @@ HAL_StatusTypeDef Production_UART_SendFrame(
     uint16_t payload_len
 );
 
+/* Run only from UART_RX task, at most one nonblocking batch per 10ms. */
+void Production_UART_ServiceDirectionTrace(UART_HandleTypeDef *huart);
+
 /**
   * @brief  发送命令应答 (cmd = original_cmd | 0x80)
   * @param  original_cmd: 收到的命令码
@@ -270,17 +335,40 @@ HAL_StatusTypeDef Production_UART_SendFrame(
   */
 HAL_StatusTypeDef Production_UART_SendACK(
     UART_HandleTypeDef* huart,
+    uint8_t  address,
     uint8_t  original_cmd,
     uint16_t sequence,
     uint8_t  result_code,
     uint8_t  stage
 );
 
+HAL_StatusTypeDef Production_UART_SendDiagTrace(UART_HandleTypeDef *huart,
+                                               uint8_t address,
+                                               const UartFrame_t *request);
+
+#define UART_HEARTBEAT_ALL_ARM_COUNT   2U
+#define UART_HEARTBEAT_ALL_PAYLOAD_LEN 14U
+
+/* Cached state snapshot; wire encoding is explicit and does not use struct layout. */
+typedef struct {
+    uint8_t address;
+    uint8_t sys_state;
+    uint8_t homed;
+    uint16_t last_error;
+} HeartbeatArmSnapshot_t;
+
+HAL_StatusTypeDef Production_UART_SendHeartbeatAll(UART_HandleTypeDef *huart,
+                                                  const UartFrame_t *request,
+                                                  const HeartbeatArmSnapshot_t *arms,
+                                                  uint8_t arm_count);
+
 /**
   * @brief  发送设备状态 (用于 0xF0 主动上报)
+  * @param  address: 本帧设备地址（四代机双臂：臂1=0x01、臂2=0x02）
   */
 HAL_StatusTypeDef Production_UART_SendStatus(
     UART_HandleTypeDef* huart,
+    uint8_t  address,
     uint8_t state_code,
     uint8_t homed,
     uint8_t emergency,
@@ -294,9 +382,11 @@ uint8_t Production_UART_MapSystemState(uint8_t sys_state);
 
 /**
   * @brief  便捷函数：用状态机的 sys_state 发送状态上报
+  * @param  address: 本帧设备地址（四代机双臂：臂1=0x01、臂2=0x02）
   */
 HAL_StatusTypeDef Production_UART_SendSysState(
     UART_HandleTypeDef* huart,
+    uint8_t  address,
     uint8_t sys_state,
     uint8_t homed,
     uint16_t alarm_code

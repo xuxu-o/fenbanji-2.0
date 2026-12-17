@@ -159,6 +159,27 @@ uint8_t SampleQueue_FindNextSample(
 );
 
 /**
+  * @brief  按 Y 从大到小列出全部可处理（PENDING 且未出区）候选的逻辑索引
+  * @param  queue: 队列指针
+  * @param  out_idx: 输出缓冲区，填入逻辑索引（0=当前队首），按 Y 降序
+  * @param  max_cnt: 输出缓冲区可容纳的条目数
+  * @retval 实际写入的条目数（0=无可处理样品）
+  * @note   2026-11-12 P4 准入调度新增：本函数**只做取数与排序，不知情跨臂判据**。
+  *         过滤口径与 SampleQueue_FindNextSample 完全一致（只认 SAMPLE_STATUS_PENDING、
+  *         跳过 Intercept_ShouldDiscard(y>SORTING_AREA_Y_MAX) 的已出区料）；
+  *         差别仅在于「返回全部候选且按 Y 降序」，供上层逐个过可行性判据。
+  * @note   返回的是**逻辑索引**（相对 head 的偏移），与 FindNextSample / PeekAt /
+  *         UpdateStatus 口径一致，可直接喂给 PeekAt 取样品。
+  * @note   复用 FindNextSample 的「快照 + 临界区」模式：阶段1 在临界区内 memcpy 快照，
+  *         阶段2 无锁做浮点比较，不在临界区内做业务判断。
+  */
+uint8_t SampleQueue_GetPendingByYDesc(
+    const SampleQueue_t* queue,
+    uint8_t* out_idx,
+    uint8_t max_cnt
+);
+
+/**
   * @brief  移除所有已离开分拣区域的样品
   * @param  queue: 队列指针
   * @param  conveyor_speed: 传送带速度 (mm/s)

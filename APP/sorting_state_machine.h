@@ -8,7 +8,7 @@
   * 本模块实现分拣系统的核心状态机：
   *
   * 工作状态（分拣流程）：
-  * IDLE → TRACK → PICKUP → MOVE → PLACE → GETFOAM → COVER → IDLE
+ * IDLE → [区域首次PREMEASURE] → TRACK → PICKUP → MOVE → PLACE → GETFOAM → COVER → IDLE
   *
   * 系统状态（全局控制）：
   * STANDBY / RUNNING / PAUSE / HOMING / ERROR / ESTOP
@@ -26,7 +26,7 @@ extern "C" {
 /* Includes ------------------------------------------------------------------*/
 #include "production_types.h"
 #include "sample_queue.h"
-#include "dynamic_zone_planner.h"  /* 动态区域规划（替代固定区域） */
+#include "zone_manager.h"  /* 固定区域表（一个ID一个区域，替代动态规划） */
 #include "intercept_calculator.h"
 #include "position_storage.h"
 #include "production_motor.h"
@@ -41,22 +41,52 @@ extern "C" {
 #define Z_REF_DEBOUNCE_MS              5U
 
 /**
+  * @brief  COVER 蛙跳：Z 提前下降时的贴料堆顶包络余量 (mm)
+  * @note   仅 COVER 覆盖阶段启用，其他状态维持原安全联锁。
+  *         语义：吸盘带着珍珠棉在 XY 移动中提前下降，棉底面最终停在
+  *         "路径约束料堆顶上方 COVER_LEAPFROG_CLEARANCE_MM" 处，
+  *         保证低空平移不刮到路径上经过的任何区域料堆。
+  *         Z提前量 = 约束下降距离 − 本臂放置偏移 − 包络余量 − 棉厚。
+  */
+#define COVER_LEAPFROG_CLEARANCE_MM  30.0f   /**< 贴料堆顶包络余量 */
+#define COVER_FOAM_THICKNESS_MM      10.0f   /**< 珍珠棉厚度：吸盘比棉底面高此值 */
+
+/**
   * @brief  测距回零相关参数
   * @note   用于优化回零速度：先快速移动到接近上参考点，再慢速爬行到光电传感器
   */
 #define HOMING_DISTANCE_MARGIN_MM      10.0f   /**< 快速移动时距离上参考点的余量 (mm) */
-#define HOMING_FAST_MOVE_RPM           350U    /**< 快速移动使用的速度 (RPM) */
+#define HOMING_FAST_MOVE_RPM           175U    /**< 快速移动使用的速度 (RPM)，半速档：350→175 */
 #define HOMING_SENSOR_READ_TIMEOUT_MS  500U    /**< 传感器读取超时时间 (ms) */
 
 /**
   * @brief  XY 角落回零参数
-  * @note   传感器触发后把当前位置设为 (0,0)，然后移动固定偏移到中心
-  *         偏移值 = 传感器到中心的距离，根据机械尺寸填写
+  * @note   传感器触发后把当前位置设为 (0,0)，再沿 X 朝机台中心回收一段距离
+  *         作为该臂的停靠点；两臂各回各的零点、不重合，避免回零后相撞。
   */
-#define CORNER_HOME_OFFSET_X_MM       (675.0f)   /**< 传感器触发后 X 轴移动到中心的距离 (mm) */
-#define CORNER_HOME_OFFSET_Y_MM       (765.0f)   /**< 传感器触发后 Y 轴移动到中心的距离 (mm) */
-#define CORNER_HOME_SPEED_RPM         (80U)     /**< 角落回零运动速度 (RPM) */
-#define CORNER_HOME_TIMEOUT_MS        (30000U)   /**< 角落回零超时 (ms) */
+#define CORNER_HOME_OFFSET_X_MM       (900.0f)   /**< 回零二段 X 朝中心回收距离 (mm)
+                                                 *   四代机双臂：两臂 X 限位各装外侧（臂1 在 +X 端、臂2 在 -X 端），
+                                                 *   触发停轴锚 0 后各朝机台中心回收本值，两臂共用、按臂取反
+                                                 *   （臂1 -X、臂2 +X）。回零收口时再把账本重锚为 0，
+                                                 *   故账本 0 = 限位点朝中心 900mm 的停靠点，两臂仍不重合。
+                                                 *   🔴 2026-11-18：300 → 900mm（换规格预设，回零位置尚未实测；
+                                                 *   电气接通后按实测回零位置最终确定本值，并同步重标区域表/A4/A1）。
+                                                 *   三代机原值 350 = 角落限位到机械中心距离，已随“共尺度对称”作废。 */
+#define CORNER_HOME_OFFSET_Y_MM       (15.0f)    /**< 回零第二阶段 Y 轴移动距离 (mm) */
+/** 角落回零运动速度 (RPM) — 2026-11-18 换规格后按"线速度不变"拆分 X/Y 两轴。
+  * 旧：X/Y 共用 CORNER_HOME_SPEED_RPM=90U，靠旧导程差（X55/Y110mm）自然产生 X82.5 / Y165mm/s。
+  * 新：等效导程 X/Y 均 22mm（物理 110mm ÷ 减速比 5:1），一宏无法让两轴跑不同速度 ⇒ 拆成两宏，
+  *     按"保原线速度"反算（倍率 X=55/22=2.5、Y=110/22=5.0）：
+  *       X：90×2.5 = **225RPM**（@22mm = 82.5mm/s，与旧一致）
+  *       Y：90×5.0 = **450RPM**（@22mm = 165.0mm/s，与旧一致）
+  *     基准取宏实际值 90（旧注释写的 180 系长期滞后的旧值，已作废）。
+  * 上限：X225 < MOTOR_MAX_RPM_X(900)、Y450 < MOTOR_MAX_RPM_Y(800)，均不钳位。
+  * 二段不再 ×2U，改用 Y 宏 450（@22mm=165mm/s，与旧二段 X180@55 / Y90@110 的 165mm/s 一致）。
+  * 锚零点跑次间离散 ≈ 速度 × 10ms 观察节拍；须配合 MOTOR_MIN_RPM=20 才不被钳回 60。 */
+#define CORNER_HOME_SPEED_X_RPM      (225U)   /**< 角落回零一段/二段 X 轴速度 (RPM)，2026-11-18 换规格反算 */
+#define CORNER_HOME_SPEED_Y_RPM      (450U)   /**< 角落回零一段/二段 Y 轴速度 (RPM)，2026-11-18 换规格反算 */
+#define CORNER_HOME_TIMEOUT_MS        (40000U)   /**< 角落回零超时 (ms)：仅供第1段"向角落找限位"用
+                                                 *   （sorting_state_machine.c:2510，起算点 = 进角落回零那一刻的 tick） */
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -131,8 +161,11 @@ typedef struct {
     /* 当前处理的样品 */
     SampleData_t current_sample;      /**< 当前正在处理的样品 */
     uint8_t has_current_sample;       /**< 是否有当前样品 */
+    uint8_t cancel_pickup_pending;    /**< 禁抓命中当前料时，等当前对准/测距子动作完成后取消 */
     uint32_t current_sample_timestamp; /**< 当前样品的时间戳（用于队列查找） */
     uint16_t current_sample_sequence;  /**< 当前样品的序列号（用于队列查找） */
+    uint8_t zone_foam_required[ZONE_SAMPLE_COUNT]; /**< 各样品区域状态：1=需要珍珠棉，0=跳过 */
+    uint8_t current_sample_foam_required; /**< 当前样品锁存状态，防止运行中途命令改写 */
 
     /* 拦截计划 */
     InterceptPlan_t intercept_plan;   /**< 当前拦截计划 */
@@ -150,14 +183,19 @@ typedef struct {
 
     /* 状态机内部标志
      * 这几组字段最容易看懵：
-     * 1. pause_*      = “当前样品正常收尾后要不要停，以及为什么停”
+     * 1. pause_*      = “当前样品正常收尾后要不要�+�，以及为什么停”
      * 2. estop_*      = “ESTOP 打断后，恢复时要不要补额外收口动作”
      * 3. reset_*      = “当前是否正处于 RESET 恢复链，以及后续 RESET 是否被收紧”
      * 4. track_*      = “TRACK 当前那次拦截计划是否还有效，是否需要重算”
      */
+    uint8_t arm_id;                   /**< 本实例负责的臂：0=臂1 1=臂2 */
+    uint8_t dev_addr;                 /**< 本实例的协议设备地址：臂1=DEVICE_ADDRESS(0x01)、臂2=0x02
+                                       *   所有 ACK/状态上报都带这个地址，上位机据此区分两臂 */
     uint8_t z_prepared;               /**< Z轴是否已准备好 */
     uint8_t vacuum_on;                /**< 真空是否开启 */
-    uint8_t pause_pending;            /**< 1=当前样品正常完成后要切 Pause/Homing；不是“立刻停” */
+    uint8_t pause_pending;            /**< 保留兼容：正常收尾后暂停的业务标志 */
+    uint32_t pause_enter_tick;        /**< 即时暂停开始时间，用于恢复时冻结超时计时 */
+    uint32_t new_material_buzzer_off_tick; /**< 新物料蜂鸣器关闭截止tick，0=未鸣叫 */
     uint8_t pause_context_reason;     /**< PauseContextReason_t，说明这次 pause_pending 为啥挂起 */
     uint8_t pause_context_zone_id;    /**< 满框暂停时关联的样品区；普通 Pause 时为 0 */
     uint8_t estop_deferred_pause_pending; /**< ESTOP 前已经挂起的“做完当前样品再暂停”意图 */
@@ -169,6 +207,11 @@ typedef struct {
     uint32_t track_timeout_ms;        /**< 当前样品TRACK动态超时（0=使用默认值） */
     float pending_conveyor_speed_mm_s; /**< 待应用的传送带速度(mm/s) */
     uint8_t conveyor_speed_update_pending; /**< 是否有待应用的传送带速度更新 */
+#if DUAL_ARM_FIX_ENABLE
+    float pending_conveyor_old_speed_mm_s; /**< F4-b：挂起瞬间本实例记录的旧带速(mm/s)。
+                                            *  全局 g_conveyor_speed 会被先执行的 arm0 改写，
+                                            *  不能留到兑现时再读，否则补推用错速度。 */
+#endif
     uint8_t track_replan_pending;     /**< 1=当前 TRACK 那次旧拦截计划已过期，下一拍要重算 */
     uint32_t track_last_plan_tick_ms; /**< 上次生成/更新拦截计划的 tick，用于限频与防抖 */
 
@@ -179,14 +222,31 @@ typedef struct {
     uint32_t homing_sensor_start_tick; /**< 测距回零：传感器读取开始时间戳 */
     uint8_t track_step;               /**< 追踪状态内部步骤 */
     uint8_t pickup_step;              /**< 吸附状态步骤 */
+    float pickup_z_descent_mm;         /**< PICKUP 测距计算出的Z轴下降距离(mm) */
+    uint32_t pickup_measure_start_tick; /**< PICKUP 测距等待/读取起始时间戳 */
+    uint8_t pickup_measure_retry_count; /**< PICKUP 测距重试次数 */
+    uint8_t premeasure_step;          /**< 拦截前摆放点预测距步骤 */
+    uint8_t place_distance_valid;     /**< 摆放点预测距缓存是否有效 */
+    uint8_t place_height_refresh_pending; /**< 本次摆放回升后是否需要测距更新区域高度 */
     uint8_t place_step;               /**< 放置状态步骤 */
-    float place_z_descent_mm;         /**< 本次放置根据Modbus测距计算出的Z轴下降距离(mm) */
-    uint32_t place_modbus_start_tick; /**< 放置状态开始读取Modbus传感器的时间戳 */
+    float place_z_descent_mm;         /**< 本次摆放使用的Z轴下降距离(mm) */
+    uint32_t place_modbus_start_tick; /**< 摆放点预测距读取 Modbus 传感器的时间戳 */
+    uint8_t place_retry_count;        /**< 摆放点预测距重试计数（成功后清零） */
     uint8_t getfoam_step;             /**< 取膜状态步骤 */
-    float getfoam_z_descent_mm;       /**< 取膜根据Modbus测距计算出的Z轴下降距离(mm) */
-    uint32_t getfoam_modbus_start_tick; /**< 取膜状态开始读取Modbus传感器的时间戳 */
+    float getfoam_z_descent_mm;       /**< 取膜根据 Modbus 测距计算出的 Z 轴下降距离 (mm) */
+    uint32_t getfoam_modbus_start_tick; /**< 取膜状态开始读取 Modbus 传感器的时间戳 */
+    uint8_t getfoam_retry_count;      /**< 取膜：测距异常重试次数（最大 3 次） */
+    float getfoam_last_distance_mm;   /**< 取膜：上一次有效测距值 (mm)，用于突变检测；0.0=尚无有效值 */
+    uint8_t getfoam_read_count;       /**< 取膜：累计读到有效值的次数（第一次读数不做突变检测） */
     uint8_t cover_step;               /**< 覆盖状态步骤 */
-    float sample_place_z_descent_mm;  /**< PLACE时计算的Z轴下降距离(mm)，供COVER复用，避免重复测距 */
+    uint8_t cover_leapfrog_active;    /**< 1=COVER 蛙跳中：安全门对 XY 豁免 Z 上限位检查，Z 与 XY 并行下降 */
+    float cover_leapfrog_advanced_mm; /**< COVER 本次实际提前下降量(mm)：step4 补降 = 总下降 − 本值 */
+    float sample_place_z_descent_mm;  /**< 拦截前预测距得到的下降距离，供PLACE/COVER复用 */
+    float zone_height_mm[ZONE_SAMPLE_COUNT]; /**< 各样品区域当前缓存的Z轴下降距离(mm) */
+    uint8_t zone_height_valid[ZONE_SAMPLE_COUNT]; /**< 各区域是否已完成本次上电后的首次校准 */
+    /* 料堆超高预警（2026-10-15）：复测换算下降距离 ≤ 阈值 → 红灯+蜂鸣（只显示 60s）；> 阈值自动解除 */
+    uint8_t stack_zone_high[ZONE_SAMPLE_COUNT];     /**< 各区域料堆超高标记："放料并复测"时更新；任一为 1 → 红灯+蜂鸣显示 60s */
+    uint32_t stack_alarm_start_tick;                /**< 料堆超高报警计时起点：0=未计时；显示满 60s 后熄灭，报警解除后清零 */
     uint8_t move_step;                /**< 移动状态步骤 */
     uint32_t move_settle_tick;        /**< XY到位后稳定等待起始tick；用于Modbus传感器读取前确保电机停稳 */
     uint8_t sensor_triggered_motor_id; /**< 满框/侧链事件关联的 motor_id；用于 HOMING 收尾时决定是否补发 0x78 */
@@ -220,6 +280,15 @@ typedef struct {
     uint32_t xy_ref_last_success_tick; /**< 上次XY参考成功时间，用于最长间隔判断 */
     uint32_t xy_ref_processed_count_since_last_success; /**< 上次XY参考成功后累计处理样品数 */
     uint32_t xy_ref_idle_armed_tick;  /**< 自动维护校准空闲计时起点；为0表示当前未armed */
+    uint32_t full_home_idle_start_tick; /**< RUNNING状态无物料空闲全轴回零计时起点 */
+    uint8_t auto_idle_home_resume_running; /**< 180秒空闲自动回零成功后恢复RUNNING */
+    uint8_t auto_idle_home_done_for_empty_period; /**< 当前连续无料周期是否已完成自动回零 */
+    uint16_t completed_samples_since_z_home; /**< 上次Z单轴回零后已完成的样品数 */
+    uint8_t z_only_homing_active; /**< 1=当前正在执行Z轴单轴回零 */
+    uint8_t xy_safety_home_active; /**< 1=因XY运动前Z未到上限位而执行的Z轴安全回零 */
+    uint32_t xy_safety_home_start_tick; /**< Z安全回零开始时间，用于超时保护 */
+    uint8_t xy_safety_resume_sys_state; /**< Z安全回零完成后恢复的系统状态 */
+    uint8_t xy_safety_resume_work_state; /**< Z安全回零完成后恢复的工作状态 */
     uint8_t xy_ref_pending_abort_reason; /**< XY校准待处理中止原因，见 XY_REF_ABORT_REASON_* */
     uint8_t xy_ref_last_diag_reason;  /**< 最近一轮XY参考诊断原因，见XYRefDiagReason_t */
     uint8_t xy_ref_last_diag_axis;    /**< 最近一轮XY参考诊断轴，MOTOR_AXIS_MAX表示无单轴归属 */
@@ -259,12 +328,21 @@ typedef struct {
 /* Exported functions prototypes ---------------------------------------------*/
 
 /**
+  * @brief  初始化分拣系统全局单例（区域表 / 拦截计算器 / 六轴电机底层）
+  * @note   上电只调用一次，且必须在所有 SortingStateMachine_Init() 之前。
+  */
+void SortingStateMachine_GlobalInit(void);
+
+/**
   * @brief  初始化分拣状态机
   * @param  sm: 状态机上下文指针
   * @param  huart: 通信串口句柄
+  * @param  arm_id: 本实例负责的臂 0=臂1 1=臂2（必须在 Init 内就定，供真空/执行器初始化用）
   * @retval 无
   */
-void SortingStateMachine_Init(SortingStateMachine_t* sm, UART_HandleTypeDef* huart);
+void SortingStateMachine_Init(SortingStateMachine_t* sm,
+                              UART_HandleTypeDef* huart,
+                              uint8_t arm_id);
 
 /**
   * @brief  状态机主循环（在FreeRTOS任务中调用）
@@ -285,6 +363,9 @@ void SortingStateMachine_Run(SortingStateMachine_t* sm);
   * @retval 无
   */
 void SortingStateMachine_ProcessCommand(SortingStateMachine_t* sm, const UartFrame_t* frame);
+/** Read both cached arm states and send one controller heartbeat response. */
+HAL_StatusTypeDef SortingStateMachine_SendHeartbeatAll(SortingStateMachine_t *arms,
+                                                       const UartFrame_t *frame);
 void SortingStateMachine_HandleRivalDeferredState(SortingStateMachine_t* sm,
                                                   uint8_t phase,
                                                   uint8_t motor_id);
@@ -292,15 +373,15 @@ void SortingStateMachine_HandleRivalDeferredState(SortingStateMachine_t* sm,
 /**
   * @brief  添加样品到队列
   * @param  sm: 状态机上下文指针
-  * @param  zone_id: 目标区域ID
+  * @param  zone_id: 目标区域ID（1~6，一个ID对应一个固定区域）
   * @param  camera_x: 摄像头位置X坐标 (float)
+  * @param  orientation_flag: 0=横板，1=竖板（需 PF12 转动控制）
   * @retval 0=成功, 1=队列已满, 2=无效区域
   */
 uint8_t SortingStateMachine_AddSample(SortingStateMachine_t* sm, 
                                       uint8_t zone_id, 
                                       float camera_x,
-                                      float length_x,
-                                      float width_y);
+                                      uint8_t orientation_flag);
 
 /**
   * @brief  开始工作
@@ -308,6 +389,12 @@ uint8_t SortingStateMachine_AddSample(SortingStateMachine_t* sm,
   * @retval 0=成功, 1=状态不允许
   */
 uint8_t SortingStateMachine_Start(SortingStateMachine_t* sm);
+
+/**
+  * @brief  轮询 XL9555 P10/P11/P12 物理按键
+  * @note   按键低电平有效，内部完成消抖和按下沿触发。
+  */
+void SortingStateMachine_ProcessPhysicalButtons(SortingStateMachine_t* sm);
 
 /**
   * @brief  暂停工作
@@ -331,11 +418,15 @@ uint8_t SortingStateMachine_Resume(SortingStateMachine_t* sm);
 void SortingStateMachine_EmergencyStop(SortingStateMachine_t* sm);
 
 /**
-  * @brief  复位
+  * @brief  登记整机复位请求（两臂都回零）
   * @param  sm: 状态机上下文指针
-  * @retval 0=成功, 1=状态不允许
+  * @retval 0=请求已受理或已合并到本轮, 1=参数无效
   */
 uint8_t SortingStateMachine_Reset(SortingStateMachine_t* sm);
+/** Call once per cycle from the state-machine task, before either arm Run(). */
+void SortingStateMachine_ProcessResetAll(void);
+/** RAM-only final gate for homing PWM; rejects cancelled or out-of-order starts. */
+uint8_t SortingStateMachine_CanStartHomingAxis(MotorAxis_t axis);
 
 /**
   * @brief  开始回零
@@ -350,6 +441,8 @@ uint8_t SortingStateMachine_StartHoming(SortingStateMachine_t* sm);
   * @param  error: 故障码
   */
 void SortingStateMachine_ForceFault(SortingStateMachine_t* sm, ErrorCode_t error);
+/* Shared direction hardware failure: stop all pulses before fault reporting. */
+void SortingStateMachine_ForceDirectionFault(void);
 
 /**
   * @brief  清空当前/最近一轮XY参考诊断信息
@@ -378,9 +471,9 @@ void SortingStateMachine_RecordXYReferenceDiag(SortingStateMachine_t* sm,
 /**
   * @brief  判断某轴当前XY参考高电平是否处于合法上下文
   * @param  sm: 状态机上下文指针
-  * @param  axis: 仅接受MOTOR_AXIS_X / MOTOR_AXIS_Y
+  * @param  axis: 接受 X1/Y1/X2/Y2（四代机双臂）
   * @retval 1=合法, 0=非法
-  * @note   用于处理X/Y同时高电平时的组合判定，避免把正常并行到位误判为故障
+  * @note   用于处理同臂X/Y同时高电平时的组合判定，避免把正常并行到位误判为故障
   */
 uint8_t SortingStateMachine_IsXYReferenceLevelLegal(const SortingStateMachine_t* sm,
                                                     MotorAxis_t axis);
@@ -456,9 +549,15 @@ uint16_t SortingStateMachine_GetZDescentTime(const SortingStateMachine_t* sm);
  * ============================================================================ */
 
 /**
-  * @brief  全局分拣状态机实例(在main.c中定义)
-  */
-extern SortingStateMachine_t g_state_machine;
+ * @brief  机械臂数量（四代机双臂）
+ * @note   宏本体已上移到 production_types.h（production_motor.c 也要用），此处仅保留说明。
+ */
+
+/**
+ * @brief  全局分拣状态机实例数组(在main.c中定义)
+ * @note   [0]=臂1（arm_id=0），[1]=臂2（arm_id=1），两实例均进入运行循环。
+ */
+extern SortingStateMachine_t g_state_machine[ARM_COUNT];
 
 #ifdef __cplusplus
 }

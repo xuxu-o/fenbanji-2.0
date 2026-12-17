@@ -31,9 +31,19 @@
 
 Stack_Size		EQU     0x400
 
-                AREA    STACK, NOINIT, READWRITE, ALIGN=3
+                AREA    STACK, NOINIT, READWRITE, ALIGN=5
+                EXPORT  StackDiag_MspBottom
+                EXPORT  StackDiag_MspTop
+StackDiag_MspBottom
 Stack_Mem       SPACE   Stack_Size
 __initial_sp
+StackDiag_MspTop
+
+; Independent exception recording stack; do not use a damaged MSP/PSP.
+                AREA    FAULT_STACK, NOINIT, READWRITE, ALIGN=3
+Fault_Stack     SPACE   0x400
+                EXPORT  StackDiag_EmergencyStackTop
+StackDiag_EmergencyStackTop
 
 
 ; <h> Heap Configuration

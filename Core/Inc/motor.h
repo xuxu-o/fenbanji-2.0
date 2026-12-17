@@ -4,9 +4,9 @@
   * @file           : motor.h
   * @brief          : 电机控制模块头文件
   *                   包含伺服电机控制的定义和函数声明
-  *                   X轴: PB8 (TIM4_CH3, APB1)
-  *                   Y轴: PC6 (TIM8_CH1, Y1/Y2脉冲硬件并联), APB2
-  *                   Z轴: PA9 (TIM1_CH2, APB2)
+  *                   四代机双臂六轴：臂1 X=PB8/TIM16_CH1 Y=PC6/TIM8_CH1  Z=PB0/TIM3_CH3
+  *                                     臂2 X=PB9/TIM17_CH1 Y=PF8/TIM13_CH1 Z=PF9/TIM14_CH1
+  *                   传送带 PD12/TIM4_CH1；详见 motor.c 的 axis_config[] / s_axis_dir[]
   ******************************************************************************
   * @attention
   *
@@ -58,7 +58,9 @@ typedef enum {
     MOTOR_OK = 0,            /**< 操作成功 */
     MOTOR_BUSY,              /**< 电机忙，拒绝新命令 */
     MOTOR_INVALID_PARAM,     /**< 参数无效 */
-    MOTOR_NOT_ENABLED        /**< 电机未使能 */
+    MOTOR_NOT_ENABLED,       /**< 电机未使能 */
+    MOTOR_Z_NOT_SAFE,        /**< X/Y运动前Z轴未确认到上限位 */
+    MOTOR_DIR_WRITE_FAIL     /**< 方向信号(DIR)写入失败，禁止发脉冲 */
 } Motor_Status_t;
 
 /**
@@ -91,17 +93,39 @@ typedef struct {
     uint32_t decel_start_pulse;           /**< 减速起始脉冲位置 */
     uint32_t cruise_period;               /**< 匀速段ARR（目标频率对应值） */
     uint32_t start_period;                /**< 起步ARR（起步频率对应值） */
+    uint32_t decel_end_period;            /**< 减速段终点ARR（独立收尾频率对应值，2026-10-23 拆出） */
 } Motor_HandleTypeDef;
 
 /**
   * @brief  轴ID枚举（底层驱动层）
   */
+/* 四代机双臂：本枚举与 MotorAxis_t 必须严格同序同值。
+ * APP 层存在 (Axis_ID_t)axis / (MotorAxis_t)axis 双向强转，数值错位会在
+ * ISR 完成回调里造成数组越界写。臂1 保持 0/1/2 与三代机一致，臂2 为 3/4/5。 */
 typedef enum {
-    AXIS_X = 0,                           /**< X轴 */
-    AXIS_Y,                               /**< Y轴（TIM2双路输出：CH1和CH2） */
-    AXIS_Z,                               /**< Z轴 */
-    AXIS_COUNT                            /**< 轴数量 = 3 */
+    AXIS_X1 = 0,                           /**< 臂1 X：PB8  / TIM16_CH1 */
+    AXIS_Y1,                               /**< 臂1 Y：PC6  / TIM8_CH1  */
+    AXIS_Z1,                               /**< 臂1 Z：PB0  / TIM3_CH3  */
+    AXIS_X2,                               /**< 臂2 X：PB9  / TIM17_CH1 */
+    AXIS_Y2,                               /**< 臂2 Y：PF8  / TIM13_CH1 */
+    AXIS_Z2,                               /**< 臂2 Z：PF9  / TIM14_CH1 */
+    AXIS_COUNT                             /**< 轴数量 = 6 */
 } Axis_ID_t;
+
+/**
+ * @brief  加减速 / 脉冲定时器诊断快照（只读）
+ * @note   用于把"时序类改动"在硬件上自证：改 PSC、改起步频率后，
+ *         语法通过并不代表寄存器真的按预期生效，必须回读实值。
+ */
+typedef struct {
+    uint32_t psc;             /**< 定时器真实 PSC，应为 MOTOR_TIM_PSC(9) */
+    uint32_t arr;             /**< 定时器当前 ARR */
+    uint32_t tim_clk;         /**< 本轴换算所用计数时钟，应为 20000000 */
+    uint32_t start_freq_hz;   /**< 本轴起步频率（RAMP_START_FREQ_*_HZ） */
+    uint32_t start_period;    /**< 起步 ARR（斜坡起点） */
+    uint32_t cruise_period;   /**< 巡航 ARR（斜坡终点） */
+    uint16_t rpm;             /**< 当前目标 RPM */
+} Motor_RampDiag_t;
 
 /* Exported constants --------------------------------------------------------*/
 
@@ -139,25 +163,78 @@ typedef enum {
 /** @defgroup Motor_Speed_Limits 电机速度限制
   * @{
   */
+/* ===== 整机半速档（2026-09-27：全部运动速度按 1/2 落地）=====
+ * 口径：所有"速度设定值(RPM)"减半；MOTOR_MAX_RPM_* 是机械/频率保护天花板，
+ *       不是运行速度，保持原值不动。
+ * 注意 MOTOR_MIN_RPM 必须一起放宽：Axis_SetSpeed_RPM() 会先把 RPM 钳到 MOTOR_MIN_RPM，
+ * 若维持 60，角落回零 80→40、Z 回零主段 117→58、Z 慢爬 50→25 会被静默顶回 60，半速档局部失效。
+ * 它只是"防 ARR 溢出"的技术底线（原 60 对应旧 200MHz 时钟的溢出点），并非运行速度：
+ * 现在 20MHz 下溢出点是 305Hz ≈ 5.7RPM，取 20 既留足余量又不会钳住任何已减半的设定值。 */
 /* 轴级 RPM 上限：
  * - 三轴 PPR 统一为 3200，RPM 上限受最大脉冲频率二次限制
  * - 200kHz / 3200 × 60 = 3750 RPM 为频率上限
- * - 以下按旧导程下的最大线速度等比换算到新导程 105mm */
-#define MOTOR_MIN_RPM               60U      /**< 最小转速（避免定时器溢出） */
-#define MOTOR_MAX_RPM_X             476U     /**< X轴最大转速 */
-#define MOTOR_MAX_RPM_Y             800U     /**< Y轴最大转速：按距选速方案下抬高天花板，供长距2倍速使用 */
-#define MOTOR_MAX_RPM_Z             400U     /**< Z轴最大转速 */
+ * - 上限是保护值，不随半速档调整 */
+#define MOTOR_MIN_RPM               20U      /**< 最小转速技术底线（半速档环境放宽，非运行速度） */
+#define MOTOR_MAX_RPM_X             2446U    /**< X轴最高档约900mm/s（145脉冲/mm、3200脉冲/圈） */
+#define MOTOR_MAX_RPM_Y             2446U    /**< Y轴最高档约900mm/s（145脉冲/mm、3200脉冲/圈） */
+#define MOTOR_MAX_RPM_Z             550U     /**< Z轴最大转速（保护天花板）：2026-10-23 提速 Z 最高 645mm/s(520RPM) → 500→550 留余量 */
 /* 兼容保留：旧通用限幅默认按X轴解释。 */
 #define MOTOR_MAX_RPM               MOTOR_MAX_RPM_X
-#define MOTOR_DEFAULT_RPM           200U     /**< 默认转速 */
-#define MOTOR_RPM_Z                 117U     /**< Z轴统一转速 */
+#define MOTOR_DEFAULT_RPM           100U     /**< 默认转速（半速档：200→100） */
+#define MOTOR_RPM_Z                 75U      /**< Z轴常速档（半速档：150→75） */
+#define MOTOR_RPM_Z_FAST            125U     /**< Z轴快速档（半速档：250→125） */
 
-/* 生产基准转速（按距选速的1倍速锚点）：
- * - X = 333mm/s 对应 190RPM；
- * - Y 命令 666mm/s 换算约 761RPM，但提速前一直被 400 上限钳住，
- *   实机 1 倍速行为即 400RPM，故基准钉在 400；长距 2 倍速 = 800RPM */
-#define MOTOR_PROD_BASE_RPM_X       190U     /**< X轴生产基准转速（短距/原速） */
-#define MOTOR_PROD_BASE_RPM_Y       400U     /**< Y轴生产基准转速（短距/原速，保持提速前钳位值） */
+/* 生产基准转速 = **X/Y 三段速的"1 段"锚点**（2026-10-01 起 X 与 Y 的档位已各自独立）：
+ *   1 段（行程 <300mm）  → 本宏
+ *   2 段（300~500mm）    → X 790RPM / Y 313RPM（APP/production_motor.c 的 X/Y_SPEED_TIER2_RPM）
+ *   3 段（>=500mm）      → X 872RPM / Y 354RPM（同上 TIER3）
+ * 2026-09-27 演进：Y 440→220（半速）→440（翻倍）→330（3/4）→**300**；X 210→105→200→400（翻倍）→**300**。
+ * 🔴 2026-10-01 现场只改 **X 轴**，当日共六轮 350/500/600 → 400/550/700 → 400/600/800
+ *    → 350/550/750 → 320/520/720 → **X = 400 / 600 / 800 RPM（撤回降速）**
+ *    （Y 全程保持 300/450/500 未动）。
+ * 🔴 2026-10-08 用户要求 **X/Y 限速 <500mm/s**：X 2/3 段 550/750→**543**（≈499.3mm/s）、
+ *    Y 三档 300/450/500→**271**（≈498.4mm/s）；X 1 段 400（≈367.8mm/s）未超、不动。
+ *    ⇒ 因此原本"X/Y 共用"的 2/3 段宏被拆成每轴独立（`X_SPEED_TIER*` / `Y_SPEED_TIER*`）。
+ * 🔴 2026-10-08 再改：用户要求 **X/Y 运动最高速度 = 400mm/s**：X 2/3 段 543→**435**（=400.0mm/s）、
+ *    Y 三档（含 1 段基准）271→**217**（≈399.1mm/s；218→400.9 超限）。
+ * 🔴 2026-10-08 三改：用户要求 **X/Y 运动最高速度 = 200mm/s（全部统一）**：
+ *    X 1 段 400→**217**、X 2/3 段 435→**217**（≈199.5mm/s）；Y 三档 217→**108**（≈198.6mm/s）。
+ *    ⇒ X/Y 三档当时**同速**（按距分档不再产生速度差；Z 轴分档不变）。
+ * 🔴 2026-10-11 四改：用户要求 **最高档 600mm/s、逐级递减 75**（只改 XY）：
+ *    3 段 = 600、2 段 = 525、1 段 = 450 mm/s ⇒
+ *    X 3 段 217→**652**（≈599.5）、X 2 段 217→**570**（≈524.1）、X 1 段 217→**489**（≈449.7）；
+ *    Y 3 段 108→**326**（≈599.5）、Y 2 段 108→**285**（≈524.1）、Y 1 段 108→**244**（≈448.7）。
+ *    ⚠️ 上限 800 仍不受影响（最高 652 < 800，不被钳）。
+ * ⏪ 2026-10-11 五改（回退）：用户要求**回退到 2026-10-08 的 400mm/s 那版**：
+ *    X 1 段 489→**400**（≈367.8mm/s）、X 2/3 段 570/652→**435**（=400.0mm/s）；
+ *    Y 1/2/3 段 244/285/326→**217**（≈399.1mm/s）。上面"四改"的 600/525/450 整体撤回。
+ * 🔁 2026-10-11 六改（取消回退）：用户要求**恢复成 600 那一版**（= 上面的"四改"状态）：
+ *    X 1 段 400→**489**（≈449.7）、X 2 段 435→**570**（≈524.1）、X 3 段 435→**652**（≈599.5）；
+ *    Y 1 段 217→**244**（≈448.7）、Y 2 段 217→**285**（≈524.1）、Y 3 段 217→**326**（≈599.5）。
+ *    ⇒ 即 3 段 600 / 2 段 525 / 1 段 450 mm/s。
+ * 🔴 2026-10-12 七改：用户要求 **X 最高档 700mm/s、逐级递减 75**（**只改 X，Y 不动**）：
+ *    X 1 段 489→**598**（≈549.9）、X 2 段 570→**679**（≈624.4）、X 3 段 652→**761**（≈699.8）；
+ *    Y 保持 1/2/3 段 = **244 / 285 / 326**（≈448.7 / 524.1 / 599.5）不变。
+ *    ⇒ X 为 3 段 700 / 2 段 625 / 1 段 550 mm/s。取整一律"不上穿目标"。
+ *    🎯 **第四/五轮降速的原因已查明（10-01 23:12）：不是脉冲频率问题，而是**
+ *       **结构故障 —— X 轴传动齿轮 + 同步带一直抖动/打滑**。
+ *       这正好解释"逐次累积漂移"：**编码器在电机轴上，齿轮/同步带打滑闭环看不见**，
+ *       主控账本记的是"发出的脉冲" ⇒ 两边都不知道，误差单向累积且不报警。
+ *       ⇒ 既已定位到机械，速度撤回原值。⚠️ **修好之前，高速下打滑更严重 ⇒ 漂移会回来。**
+ *   加速段全程未受速度档影响 —— 起步频率 398/282/340Hz（三轴 2500mm/s²）独立于此。
+ * 🔴 2026-10-16 八改：用户要求 **X 最高档 800mm/s、Y 最高档 650mm/s**：
+ *    X 1 段 654→**709**（≈649.9）、X 2 段 736→**790**（≈724.2）、X 3 段 818→**872**（≈799.4）；
+ *    Y 1 段 272→**272**（≈498.7）、Y 2 段 313→**313**（≈573.8）、Y 3 段 354→**354**（≈649.0）。
+ *    ⇒ X 为 3 段 800 / 2 段 725 / 1 段 650 mm/s；Y 为 3 段 650 / 2 段 575 / 1 段 500 mm/s。
+ *    取整一律"不上穿目标"。X 3 段 872RPM 超旧上限 850，`MOTOR_MAX_RPM_X` 抬到 900。
+ * ⚠️ `MOTOR_MAX_RPM_X` 现为 **900**，判据 `rpm > max` 才钳，故 872 不被钳；
+ *    再往上调档位超过 900 才会被静默钳回 900。
+ *    X 各档脉冲频率：709→37.8k、790→42.1k、872→**46.5kHz**。 */
+/* 2026-11-25：两臂X/Y按300/500mm分界自动选800/850/900mm/s。
+ * 按实际145脉冲/mm、3200脉冲/圈换算RPM=速度×145×60/3200，取整不超过目标。
+ * 1段2175RPM=800mm/s；2段2310RPM≈849.66mm/s；3段2446RPM≈899.68mm/s。 */
+#define MOTOR_PROD_BASE_RPM_X       2175U    /**< X轴 1 段速 =800mm/s */
+#define MOTOR_PROD_BASE_RPM_Y       2175U    /**< Y轴 1 段速 =800mm/s */
 /* 兼容保留旧宏名，避免其他代码引用报错 */
 #define MOTOR_RPM_Z_UP              MOTOR_RPM_Z
 #define MOTOR_RPM_Z_DOWN            MOTOR_RPM_Z
@@ -185,26 +262,65 @@ typedef enum {
 /** @defgroup Ramp_Parameters 梯形加减速参数
   * @{
   */
-/* 轴级起步频率：
- * - 三轴 PPR 统一为 3200 后，起步频率需根据实际线速度重新核算
- * - 旧值基于不同 PPR 计算，当前保留待调 */
-#define RAMP_START_FREQ_X_HZ        7000U
-#define RAMP_START_FREQ_Y_HZ        4500U
-#define RAMP_START_FREQ_Z_HZ        7000U
+/* 轴级起步频率（= 梯形斜坡的收尾速度，决定"起步/收尾有多柔和"）：
+ * - 这是本项目里真正控制加减速柔和度的旋钮，不是 RAMP_ACCEL_* ！
+ * - 斜坡由 David Austin 递推产生；其隐含加速度与 accel 宏无关，**实测**满足：
+ *       a ≈ 0.90 * f_start^2   [Hz/s]     （换算: a/3200*60 [RPM/s]）
+ *   从 f_start 爬到 f_target 所需脉冲数 ≈ (f_target/f_start)^2。
+ *   f_start 越低 → 斜坡越长越柔，且收尾刹停速度 = f_start 对应的线速度。
+ *   ⚠️ 早前注释写的 a ≈ f_start^2/2 是错的：实测比例常数约 0.90，不是 0.5
+ *      （用 400~3052Hz 多档跑 firmware 同款算法拟合，比值稳定在 0.896~0.898）。
+ * - 之前 7000/4500Hz 时 (f_target/f_start)^2 只有 1.6~5，
+ *   斜坡 1~27 步就走完，等于"起步即满速、收尾从 120~160mm/s 直接刹停"——这才是抖的来源。
+ * - 2026-09-27 现取值：三轴**线加速度统一标定为 2500 mm/s²**（用户要求）。
+ *   三轴每毫米脉冲数不同（X 58 / Y 29 / Z 43），要让"mm/s²"一致就必须给三轴不同的起步频率：
+ *       a_线 = 0.9*f_start^2 / PPM   →   f_start = sqrt(a*PPM/0.9)
+ *   标定值（用 firmware 同款算法逐 Hz 扫出来的，实测误差均 ≤0.2%）：
+ *       2026-09-27：X 398Hz→2501、Y 282Hz→2503、Z 340Hz→2495 mm/s²（三轴统一 2500）
+ *   标定口径：平均加速度 = (v_target - v_start) / (从起步到达 99% 目标速度的时间)。
+ * - 2026-10-16 提速：速度上限提到 X 800 / Y 650 mm/s 后，2500 mm/s² 的加速段行程过长
+ *   （X 跑到满速需 460mm，超过 1/2 段行程，档位形同虚设），故把 X/Y/Z 加速度分开提高：
+ *       X：2500→**3500** mm/s²（起步频率 398→**475**Hz，实测 3490）
+ *       Y：2500→**3500** mm/s²（起步频率 282→**336**Hz，实测 3493）
+ *   Z 轴：2500→**3500** mm/s²（起步频率 340→**407**Hz，实测 3494）。取整一律"不上穿目标"。
+ * - 下限硬约束：ARR 16位 → f_start >= tim_clk/65536。当前 PSC=19(10MHz) → 153Hz，
+ *   Y 的旧336Hz可放下；**若把 PSC 改回9(20MHz)，下限升到305Hz，当前491Hz也可放下**。
+ * - 2026-11-25 当前X/Y均为145脉冲/mm，两臂起步频率统一491Hz：
+ *       a_线 ≈ 0.9×491²/145 = 1496mm/s²，接近1500；三档速度共用此起步频率。
+ *   上述3500mm/s²为旧脉冲当量下的历史标定，Z参数保持原样。 */
+#define RAMP_START_FREQ_X_HZ        491U     /**< 两臂X轴：145脉冲/mm，近似加速度1496mm/s² */
+#define RAMP_START_FREQ_Y_HZ        491U     /**< 两臂Y轴：145脉冲/mm，近似加速度1496mm/s² */
+#define RAMP_START_FREQ_Z_HZ        407U     /**< Z轴起步频率 → 线加速度 3494 mm/s²（2026-10-16 提速：3000→3500，377→407） */
 /* 兼容保留：旧通用起步频率默认按X轴解释。 */
 #define RAMP_START_FREQ_HZ          RAMP_START_FREQ_X_HZ
-#define RAMP_ACCEL_X                12500U   /**< X轴加速度 */
-/* Y 轴 PPR=3200、PPM=30 */
-#define RAMP_ACCEL_Y                15250U   /**< Y轴加速度 */
-#define RAMP_ACCEL_Z                100000U  /**< Z轴历史基准加速度（保留兼容） */
-#define RAMP_ACCEL_Z_UNIFIED        3000U    /**< Z轴统一加速度 */
+
+/* 减速终点频率（独立于起步频率）：减速收尾刹停速度的下限。
+ * 起步频率身兼"加速起点 + 减速终点"两职，拆出独立终点才能在不改加速柔和度下砍掉减速长尾。
+ * 值越大 → 减速越早刹停、长尾越短，但到位冲击越大；须满足 起步频率 ≤ 本值 ≤ 目标频率。
+ * 🔴 2026-10-23 保守版：X/Z 只小幅抬高（+7%），重点治 Y 长尾（336→400，+19%）。
+ *   历史收尾速度：X 8.19→8.79、Y 11.59→13.79、Z 9.47→10.12 mm/s。
+ *   2026-11-25：Y终点400→491Hz，与新起步频率匹配；当前X/Y收尾约3.52/3.39mm/s。 */
+#define RAMP_DECEL_END_FREQ_X_HZ    510U
+#define RAMP_DECEL_END_FREQ_Y_HZ    491U
+#define RAMP_DECEL_END_FREQ_Z_HZ    435U
+/* 注意：RAMP_ACCEL_* / RAMP_DECEL_* 在本实现里**不是**斜坡斜率，也不等于物理加速度。
+ * 它们只通过 accel_pulses = (f_target^2-f_start^2)/(2*accel) 决定"相位切换时刻"
+ * （加速段何时结束、减速段从第几个脉冲开始），斜率本身由 Austin 递推决定。
+ * 实测：把 X/Y/Z 六个值整体 ×0.5 甚至 ×0.2，速度包络一字不变（三角形行程下
+ * accel_pulses = pulses*decel/(accel+decel) 对同倍缩放恒定）。
+ * 所以"调加速度"请改上面的 RAMP_START_FREQ_*；这组值保留原值不动。 */
+#define RAMP_ACCEL_X                7500U    /**< X轴相位分界参数（非斜率，按距选速口径）2026-10-23 5000→7500 */
+/* Y 轴 PPR=3200、PPM=29 */
+#define RAMP_ACCEL_Y                9000U    /**< Y轴相位分界参数（非斜率，按距选速口径）2026-10-23 6100→9000 */
+#define RAMP_ACCEL_Z                50000U   /**< Z轴历史基准加速度（保留兼容） */
+#define RAMP_ACCEL_Z_UNIFIED        15000U   /**< Z轴相位分界参数（统一，非斜率） */
 /* 兼容保留旧宏名 */
 #define RAMP_ACCEL_Z_UP             RAMP_ACCEL_Z_UNIFIED
 #define RAMP_ACCEL_Z_DOWN           RAMP_ACCEL_Z_UNIFIED
-#define RAMP_DECEL_X                12875U   /**< X轴减速度 */
-#define RAMP_DECEL_Y                15250U   /**< Y轴减速度 */
+#define RAMP_DECEL_X                7700U    /**< X轴相位分界参数（非斜率，保持 accel:decel 比例）2026-10-23 5150→7700 */
+#define RAMP_DECEL_Y                9000U    /**< Y轴相位分界参数（非斜率）2026-10-23 6100→9000 */
 #define RAMP_DECEL_Z                RAMP_ACCEL_Z
-#define RAMP_DECEL_Z_UNIFIED        5000U    /**< Z轴统一减速度 */
+#define RAMP_DECEL_Z_UNIFIED        25000U   /**< Z轴相位分界参数（统一，非斜率） */
 /* 兼容保留旧宏名 */
 #define RAMP_DECEL_Z_UP             RAMP_DECEL_Z_UNIFIED
 #define RAMP_DECEL_Z_DOWN           RAMP_DECEL_Z_UNIFIED
@@ -218,28 +334,45 @@ typedef enum {
 #define MOTOR_MAX_PULSES            1000000U /**< 最大脉冲数 */
 /** @} */
 
-/** APB2定时器时钟频率 (TIM1/TIM8: H7 400MHz SYSCLK, APB2 /2=100MHz, timer x2=200MHz) */
-#define MOTOR_TIM_APB2_CLK          200000000U
+/* 三路脉冲定时器的"计数时钟"= 定时器内核时钟 / (PSC+1)。
+ * 内核：H7 400MHz SYSCLK → APBx /2 = 100MHz → 定时器 x2 = 200MHz（PSC=0 时的口径）。
+ * 演进：tim.c 里 TIM1(Z)/TIM4(X)/TIM8(Y) 的 PSC 由 0 → 9（20MHz）→ **19（10MHz）**。
+ *   频率(Hz) = tim_clk / (ARR+1)，ARR 16位上限 65535 → 最低可发频率 = tim_clk/65536：
+ *     PSC=0  → 200MHz → 3052Hz
+ *     PSC=9  →  20MHz →  305Hz
+ *     PSC=19 →  10MHz →  153Hz   ← 当前X/Y起步491Hz（近似1500mm/s²），Z起步407Hz，均可放下
+ *   注意：任意给定频率对应的 ARR 会随 tim_clk 等比缩放，**输出波形完全一致**，
+ *         变的只是"能表示的最低频率"——所以每次都是纯能力扩展，无行为回退。
+ *   代价：高端的周期分辨率变粗（200kHz 时 ARR=49），对"只要脉冲边沿"的步进驱动无影响。 */
+/** APB2定时器时钟频率 (TIM1/TIM8: 内核200MHz, PSC=19 → 10MHz) */
+#define MOTOR_TIM_APB2_CLK          10000000U
 
-/** APB1定时器时钟频率 (TIM4: H7 400MHz SYSCLK, APB1 /2=100MHz, timer x2=200MHz) */
-#define MOTOR_TIM_APB1_CLK          200000000U
+/** APB1定时器时钟频率 (TIM4: 内核200MHz, PSC=19 → 10MHz) */
+#define MOTOR_TIM_APB1_CLK          10000000U
+
+/** 三路脉冲定时器统一预分频值（必须与 tim.c 里 TIM1/TIM4/TIM8 的 PSC 一致）。
+ *  Axis_Init 会在上电时用它强制纠偏，防止 CubeMX 重新生成 tim.c 后 PSC 被复位成 0
+ *  —— 那种情况下实际脉冲频率会比命令值高 10 倍，属于会撞机的失效模式
+ *  （PSC 与 MOTOR_TIM_APBx_CLK 必须成对改，两处不一致同样是 10 倍级偏差）。 */
+#define MOTOR_TIM_PSC               19U
 
 /** @defgroup Lead_Screw_Parameters 丝杆导轨参数
   * @{
   */
-/* 各轴等效导程（含机械传动比） */
-#define LEAD_SCREW_PITCH_X_MM       105.0f   /**< X轴等效导程 105mm/圈（同步带传动） */
-#define LEAD_SCREW_PITCH_Y_MM       52.5f    /**< Y轴等效导程 52.5mm/圈 */
-#define LEAD_SCREW_PITCH_Z_MM       75.0f    /**< Z轴等效导程 75mm/圈 */
+/* 各轴等效导程（含机械传动比）
+ * 2026-11-18 换规格：X/Y 物理导程 110mm、减速比 5:1 ⇒ 等效导程 22mm/圈（旧 X55/Y110 作废）；Z 未换仍 75mm。 */
+#define LEAD_SCREW_PITCH_X_MM       22.0f    /**< X轴等效导程 22mm/圈（2026-11-18 换规格：110/5） */
+#define LEAD_SCREW_PITCH_Y_MM       22.0f    /**< Y轴等效导程 22mm/圈（2026-11-18 换规格：110/5） */
+#define LEAD_SCREW_PITCH_Z_MM       75.0f    /**< Z轴等效导程 75mm/圈（未换规格） */
 
 /* 各轴每毫米脉冲数 = PULSES_PER_REV / PITCH
  *
  * 这是“位移精度是否保持”的第二真值源：
  * - 驱动器电子齿轮一旦改动，代码侧 PPM 必须同步改
- * - 三轴均 3200 脉冲/圈；X 导程 105mm，Y 导程 52.5mm，Z 导程 75mm
+ * - 三轴均 3200 脉冲/圈；现行等效导程 X22mm / Y22mm / Z75mm（2026-11-18 换规格后）
  * - 只要这里与驱动器保持一致，距离换算就不会出错 */
-#define PULSES_PER_MM_X             30U      /**< X轴: 3200/105 = 30.48 脉冲/mm，取整为 30 */
-#define PULSES_PER_MM_Y             61U      /**< Y轴: 3200/52.5 = 60.95 脉冲/mm，取整为 61 */
+#define PULSES_PER_MM_X             145U     /**< X轴: 3200/22 = 145.45 脉冲/mm，取整 145（2026-11-18；旧 58=3200/55） */
+#define PULSES_PER_MM_Y             145U     /**< Y轴: 3200/22 = 145.45 脉冲/mm，取整 145（2026-11-18；旧 29=3200/110） */
 #define PULSES_PER_MM_Z             43U      /**< Z轴: 3200/75  = 42.67 脉冲/mm，取整为 43 */
 /* 兼容保留旧宏名 */
 #define PULSES_PER_MM_Z_DOWN        PULSES_PER_MM_Z
@@ -260,9 +393,16 @@ typedef enum {
 
 /* X轴限位：垂直传送带方向
  * 回零 Phase1 搜索采用“走到传感器触发为止”语义，限位只作最大行程帽，
- * 必须大于任意起始点到传感器的最大距离；放宽到 ±2000mm 覆盖未知初始位置 */
-#define MIN_POSITION_X_MM           -2000.0f /**< X轴最小位置（回零搜索最大行程帽） */
-#define MAX_POSITION_X_MM           2000.0f  /**< X轴最大位置 */
+ * 必须大于任意起始点到传感器的最大距离。
+ * 2026-09-30 按现场要求由 ±2000 放宽到 **±4000**（扩大 PICKUP 拦截 X 的可达范围，
+ * 同步改了 production_types.h 的 SORTING_AREA_X_MIN/MAX —— 两者取交集，必须同改）。
+ * ⚠️ 本值**同时是 X 角落回零的搜索行程帽**（sorting_state_machine.c：
+ *    x_home_delta = MIN_POSITION_X_MM - current_x）⇒ 放宽后最坏情况搜索行程由 4m 变 8m，
+ *    在 250RPM(229.9mm/s) 下约 34.8s > CORNER_HOME_TIMEOUT_MS(30s)，极端起始位置会触发超时。
+ * ⚠️ 它也是 X 唯一的软件防线（普通运动越限返回 MOTOR_INVALID_PARAM，不钳位）：
+ *    放宽前请确认机台 X 的真实机械行程确实够用，别把保护拆掉。 */
+#define MIN_POSITION_X_MM           -4000.0f /**< X轴最小位置（回零搜索最大行程帽） */
+#define MAX_POSITION_X_MM           4000.0f  /**< X轴最大位置 */
 
 /* Y轴限位：沿传送带方向（同 X，Phase1 语义为搜索到传感器为止） */
 #define MIN_POSITION_Y_MM           -2000.0f /**< Y轴最小位置 */
@@ -278,7 +418,7 @@ typedef enum {
 /** @} */
 
 /** @defgroup Motor_Enable_Pins 电机使能（EN）引脚配置
- * 使能=拉高，失能=拉低。Y轴一拖二：Y1/Y2 两驱动器 EN 并联共用一个脚。
+ * 以下 EN 宏为三代机遗留；四代机六轴硬件无 EN 线，Axis_Enable/Disable 只置软件标志。
  * Z 轴无 EN 线（硬件常使能），不参与。
  * 注意：CubeMX(.ioc) 未配置 PD3/PD14，GPIO 初始化在 motor.c 的 Axis_Init 中手工完成，
  *       重新生成代码不会被覆盖。
@@ -358,7 +498,7 @@ uint32_t Axis_EstimateMoveTimeMs(Axis_ID_t axis, float distance_mm, Motor_Direct
 
 /**
   * @brief  初始化指定轴
-  * @param  axis: 轴ID (AXIS_X 或 AXIS_Y 或 AXIS_Z)
+  * @param  axis: 轴ID (AXIS_X1 或 AXIS_Y1 或 AXIS_Z1)
   * @retval 无
   */
 void Axis_Init(Axis_ID_t axis);
@@ -400,9 +540,9 @@ uint8_t Axis_IsEnabled(Axis_ID_t axis);
   * @brief  设置指定轴方向
   * @param  axis: 轴ID
   * @param  dir: 方向 (MOTOR_DIR_CW 或 MOTOR_DIR_CCW)
-  * @retval 无
+  * @retval MOTOR_OK 方向写成功；MOTOR_DIR_WRITE_FAIL 方向写入失败（禁止发脉冲）
   */
-void Axis_SetDirection(Axis_ID_t axis, Motor_Direction_t dir);
+Motor_Status_t Axis_SetDirection(Axis_ID_t axis, Motor_Direction_t dir);
 
 /** @} */
 
@@ -436,6 +576,18 @@ uint16_t Axis_GetSpeed_RPM(Axis_ID_t axis);
  */
 void Axis_SetRampBoost(Axis_ID_t axis, uint8_t on);
 
+/**
+ * @brief  读取指定轴的加减速/定时器诊断快照（只读，供串口自证）
+ * @param  axis: 轴ID
+ * @param  out:  输出快照
+ * @retval 1=成功, 0=参数非法
+ * @note   psc 必须是 9、tim_clk 必须是 20000000。
+ *         若 psc 回读到 0，说明 CubeMX 重新生成把 tim.c 的 PSC 改回了 0，
+ *         此时实际脉冲频率会是命令值的 10 倍——属于会撞机的失效模式。
+ *         （Axis_Init 里有上电强制纠偏，正常不会出现这种情况。）
+ */
+uint8_t Motor_GetRampDiag(Axis_ID_t axis, Motor_RampDiag_t* out);
+
 /** @} */
 
 /** @defgroup Axis_Motion_Functions Axis层运动控制函数
@@ -450,6 +602,9 @@ void Axis_SetRampBoost(Axis_ID_t axis, uint8_t on);
   * @retval Motor_Status_t 操作状态
   */
 Motor_Status_t Axis_MovePulses(Axis_ID_t axis, uint32_t pulses, Motor_Direction_t dir);
+/** Homing-only explicit speed, with ramp and a final state/cancellation check. */
+Motor_Status_t Axis_MovePulsesWithSpeed(Axis_ID_t axis, uint32_t pulses,
+                                     Motor_Direction_t dir, uint16_t rpm);
 
 /**
   * @brief  以恒速无加减速方式移动指定轴
@@ -516,6 +671,10 @@ void Axis_RegisterCallback(Axis_ID_t axis, void (*cb)(Axis_ID_t));
   */
 uint8_t Axis_FreezeProgress(Axis_ID_t axis, uint32_t* current_pulses, uint32_t* target_pulses);
 
+/* Override the ramp profile for the next trapezoidal move only. */
+void Axis_SetRampProfileOverride(Axis_ID_t axis, uint32_t accel, uint32_t decel);
+void Axis_ClearRampProfileOverride(Axis_ID_t axis);
+
 /** @} */
 
 /* -------------------------------------------------------------------------- */
@@ -523,38 +682,29 @@ uint8_t Axis_FreezeProgress(Axis_ID_t axis, uint32_t* current_pulses, uint32_t* 
 /* -------------------------------------------------------------------------- */
 
 /**
- * @brief  TIM4脉冲计数和停止控制回调（X轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- * @retval 无
+ * @brief  六轴脉冲计数回调（由 HAL_TIM_PeriodElapsedCallback 按 Instance 分发）
+ * @note   一条定时器只服务一条轴；TIM8/TIM13 共享 IRQn，但 ARR 各自独立。
+ *         TIM4 已改作传送带脉冲，不再挂任何轴回调。
  */
-void Motor_TIM4_Callback(void);
-
-/**
- * @brief  TIM8脉冲计数和停止控制回调（Y轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- *         Y轴单路TIM8_CH1(PC6)输出，Y1/Y2驱动器脉冲硬件并联
- * @retval 无
- */
-void Motor_TIM8_Callback(void);
-
-/**
- * @brief  TIM1脉冲计数和停止控制回调（Z轴）
- * @note   由HAL_TIM_PeriodElapsedCallback调用
- * @retval 无
- */
-void Motor_TIM1_Callback(void);
+void Motor_TIM16_Callback(void);   /* 臂1 X */
+void Motor_TIM17_Callback(void);   /* 臂2 X */
+void Motor_TIM8_Callback(void);    /* 臂1 Y */
+void Motor_TIM13_Callback(void);   /* 臂2 Y */
+void Motor_TIM3_Callback(void);    /* 臂1 Z */
+void Motor_TIM14_Callback(void);   /* 臂2 Z */
 
 /* -------------------------------------------------------------------------- */
 /*                              传送带驱动                                    */
 /* -------------------------------------------------------------------------- */
 
 /**
-  * @brief  按上位机指令应用传送带速度/方向（TIM3_CH4脉冲频率，无使能线）
+  * @brief  按上位机指令应用传送带速度/方向（四代机 TIM4_CH1 脉冲频率，无使能线）
   * @param  direction_code: 0=停止, 1=正转, 2=反转
   * @param  speed_mm_s: 目标带速 (mm/s)，取绝对值使用
-  * @retval 无
+  * @note  仅供已校验的上位机 0x40 路径调用；同方向改速不重复写方向。
+  * @retval HAL_OK 方向已校验（或已停止）；HAL_ERROR 校验/写入失败，禁止启动
   */
-void Conveyor_Apply(uint8_t direction_code, float speed_mm_s);
+HAL_StatusTypeDef Conveyor_Apply(uint8_t direction_code, float speed_mm_s);
 
 #ifdef __cplusplus
 }

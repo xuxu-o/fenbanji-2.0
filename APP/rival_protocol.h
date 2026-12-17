@@ -28,7 +28,7 @@
  *
  * 说明：
  * - 当前物理 UART 承载口由 APP/mydefine.h 中的 RIVAL_LINK_UART 决定
- * - 当前默认是 UART4；后续硬件修复后可切回 USART6
+ * - 当前默认是 UART4；PG14 已改作真空继电器输出，切回 USART6 前需重新分配 TX 引脚
  * - 本协议自身不关心具体走哪一路 UART，只关心帧格式与命令语义 */
 
 #ifndef __RIVAL_PROTOCOL_H__
@@ -180,7 +180,9 @@ HAL_StatusTypeDef RivalProtocol_SendMoveCommand(
   * @retval 1=完整帧接收完成且CRC校验通过，0=帧未完成或CRC错误
   *
   * @note   调用点：Task_UART_RX任务中，从uart_ring_getchar获取字节后调用
-  * @note   接收到完整0x77帧后，调用者需提取motor_id并调用ZoneManager_HandleFullEvent()
+  * @note   [已废弃] 旧链路原本在收到完整0x77帧后调用 ZoneManager_HandleFullEvent()。
+  *         四代机 ENABLE_RIVAL_LINK=0、USART3 已让给两个 Modbus 探头，侧链不再使用；
+  *         当前满框由本臂 PLACE 复测堆高判定，只报警/上报并继续抓取。
   * @note   CRC校验失败时丢弃帧，不上报错误（自动恢复）
   */
 uint8_t RivalProtocol_ReceiveByte(RivalReceiver_t* receiver, uint8_t byte);

@@ -96,7 +96,7 @@
 /* Z轴双参考输入监视模式（启用后替代状态机任务，循环打印PB4/PB5原始电平，方便手动点动联调） */
 //#define Z_REF_INPUT_MONITOR_TEST_MODE
 
-/* 真空继电器IO测试模式（沿用 VALVE_TEST_MODE 名称，启用后替代状态机任务，验证 PF9 开关链路） */
+/* 真空继电器IO测试模式（沿用 VALVE_TEST_MODE 名称，启用后替代状态机任务，验证 PG14 开关链路） */
 //#define VALVE_TEST_MODE
 
 /* 电机GPIO测试模式（启用后替代状态机任务，周期性切换各电机DIR/EN电平） */
